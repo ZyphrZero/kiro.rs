@@ -552,6 +552,15 @@ pub struct AvailableModelItem {
     /// 最大输出 Token 数
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<i64>,
+    /// 计费倍率（上游 `rateMultiplier`）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_multiplier: Option<f64>,
+    /// 计费单位（上游 `rateUnit`，如 "Credit"）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_unit: Option<String>,
+    /// 上游声明可用的 effort 档位；未声明时省略
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub supported_efforts: Vec<String>,
 }
 
 /// 真实模型请求测试参数。

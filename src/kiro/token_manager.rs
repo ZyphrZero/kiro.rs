@@ -8670,6 +8670,9 @@ mod tests {
                     model_name: None,
                     description: None,
                     token_limits: None,
+                    rate_multiplier: None,
+                    rate_unit: None,
+                    additional_model_request_fields_schema: None,
                 })
                 .collect(),
         }

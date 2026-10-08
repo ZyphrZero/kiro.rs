@@ -51,6 +51,15 @@ pub struct Model {
     /// 上下文窗口（输入 token 上限），对应上游 `maxInputTokens`。
     pub context_window: i32,
     pub max_tokens: i32,
+    /// 计费倍率，对应上游 `rateMultiplier`；自定义模型或上游未提供时省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_multiplier: Option<f64>,
+    /// 计费单位，对应上游 `rateUnit`（如 "Credit"）；未提供时省略。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_unit: Option<String>,
+    /// 上游声明可用的 `output_config.effort` 档位；未声明时省略。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub supported_efforts: Vec<String>,
 }
 
 /// 模型列表响应

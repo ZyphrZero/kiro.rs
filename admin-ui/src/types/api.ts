@@ -179,6 +179,12 @@ export interface AvailableModelItem {
   description?: string
   maxInputTokens?: number
   maxOutputTokens?: number
+  /** 计费倍率（上游 rateMultiplier） */
+  rateMultiplier?: number
+  /** 计费单位（上游 rateUnit，如 "Credit"） */
+  rateUnit?: string
+  /** 上游声明可用的 effort 档位 */
+  supportedEfforts?: string[]
 }
 
 // 真实模型请求测试结果

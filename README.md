@@ -610,6 +610,8 @@ KIRO_API_KEY=ksk_xxx ./kiro-rs
 
 `GET /v1/models` 会查询当前客户端 Key 所属分组可访问的凭据，返回这些凭据上游模型列表的去重并集，不额外生成 `-thinking` 模型。列表按凭据缓存，默认 TTL 为一小时；刷新部分失败时继续使用最后一次成功缓存。为兼容已有客户端，请求中仍可使用 `-thinking` 后缀自动开启 Thinking。
 
+每个模型条目除 `context_window`、`max_tokens` 外，还会带上上游声明的计费与推理信息（上游未提供时字段省略）：`rate_multiplier`（计费倍率）、`rate_unit`（计费单位，如 `Credit`）、`supported_efforts`（可用的 `output_config.effort` 档位）。多个凭据返回同一模型时，倍率取最大值。自定义模型不带这三项。Admin 的可用模型接口对应字段为 `rateMultiplier`、`rateUnit`、`supportedEfforts`。
+
 请求模型按以下顺序解析：
 
 1. 优先匹配 `customModels` 中的显式别名。

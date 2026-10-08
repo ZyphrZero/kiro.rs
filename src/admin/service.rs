@@ -182,6 +182,7 @@ fn available_models_response(
         .models
         .into_iter()
         .map(|model| {
+            let supported_efforts = model.supported_efforts();
             let (max_input_tokens, max_output_tokens) = model
                 .token_limits
                 .map(|limits| (limits.max_input_tokens, limits.max_output_tokens))
@@ -192,6 +193,9 @@ fn available_models_response(
                 description: model.description,
                 max_input_tokens,
                 max_output_tokens,
+                rate_multiplier: model.rate_multiplier,
+                rate_unit: model.rate_unit,
+                supported_efforts,
             }
         })
         .collect();
@@ -5137,6 +5141,39 @@ mod tests {
             serde_json::to_value(&response).unwrap()["selectionMode"],
             "specified"
         );
+    }
+
+    #[test]
+    fn available_models_response_exposes_rate_and_efforts() {
+        let upstream: ListAvailableModelsResponse = serde_json::from_value(serde_json::json!({
+            "models": [
+                {
+                    "modelId": "claude-sonnet-5.5",
+                    "rateMultiplier": 1.3,
+                    "rateUnit": "Credit",
+                    "additionalModelRequestFieldsSchema": {
+                        "properties": { "output_config": { "properties": { "effort": {
+                            "enum": ["low", "high", "max"]
+                        }}}}
+                    }
+                },
+                { "modelId": "plain" }
+            ]
+        }))
+        .unwrap();
+
+        let response = available_models_response(1, ModelSelectionMode::Priority, upstream);
+        let json = serde_json::to_value(&response).unwrap();
+
+        assert_eq!(json["models"][0]["rateMultiplier"], 1.3);
+        assert_eq!(json["models"][0]["rateUnit"], "Credit");
+        assert_eq!(
+            json["models"][0]["supportedEfforts"],
+            serde_json::json!(["low", "high", "max"])
+        );
+        // 上游没给的字段整体省略，保持对旧前端兼容
+        assert!(json["models"][1].get("rateMultiplier").is_none());
+        assert!(json["models"][1].get("supportedEfforts").is_none());
     }
 
     #[test]
