@@ -1342,6 +1342,12 @@ pub struct CredentialEntrySnapshot {
     /// 凭据添加（创建）时间（RFC3339 格式）；旧凭据缺失时为 None
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    /// SSO / Auth Region（`auth_region` 优先，否则 `region`）。重新登录表单用来回填。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// SSO Start URL。重新登录表单用来回填。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_url: Option<String>,
 }
 
 /// 凭据管理器状态快照
@@ -2732,6 +2738,38 @@ impl MultiTokenManager {
         }
     }
 
+    /// 记录一次已经返回给调用方的刷新失败，不吞掉原始错误。
+    ///
+    /// 模型列表、余额等管理路径会把错误继续往上抛；这里只负责让失败次数出现在凭据状态里，
+    /// 管理页据此把操作引导到重新登录。限流不计数。
+    fn note_refresh_failure(&self, id: u64, error: &anyhow::Error) {
+        if error.downcast_ref::<UpstreamRateLimitError>().is_some() {
+            return;
+        }
+        if error.downcast_ref::<RefreshTokenInvalidError>().is_some() {
+            if !self.try_reload_credential_from_file(id) {
+                self.report_refresh_token_invalid(id);
+            }
+            return;
+        }
+        self.report_refresh_failure(id);
+    }
+
+    async fn refresh_or_note(
+        &self,
+        id: u64,
+        credentials: &KiroCredentials,
+        proxy: Option<&ProxyConfig>,
+    ) -> anyhow::Result<KiroCredentials> {
+        match refresh_token(credentials, &self.config, proxy).await {
+            Ok(credentials) => Ok(credentials),
+            Err(error) => {
+                self.note_refresh_failure(id, &error);
+                Err(error)
+            }
+        }
+    }
+
     /// 选择优先级最高的未禁用凭据作为当前凭据（内部方法）
     ///
     /// 纯粹按优先级选择，不排除当前凭据，用于优先级变更后立即生效
@@ -3899,6 +3937,15 @@ impl MultiTokenManager {
                     source_channel: e.credentials.source_channel.clone(),
                     metadata: e.credentials.metadata.clone(),
                     created_at: e.credentials.created_at.clone(),
+                    region: [e.credentials.auth_region.clone(), e.credentials.region.clone()]
+                        .into_iter()
+                        .flatten()
+                        .find(|value| !value.trim().is_empty()),
+                    start_url: e
+                        .credentials
+                        .start_url
+                        .clone()
+                        .filter(|value| !value.trim().is_empty()),
                 })
                 .collect(),
             current_id,
@@ -4314,9 +4361,9 @@ impl MultiTokenManager {
                 if is_token_expired(&current_creds) || is_token_expiring_soon(&current_creds) {
                     let global_proxy = self.proxy.lock().clone();
                     let effective_proxy = current_creds.effective_proxy(global_proxy.as_ref());
-                    let new_creds =
-                        refresh_token(&current_creds, &self.config, effective_proxy.as_ref())
-                            .await?;
+                    let new_creds = self
+                        .refresh_or_note(id, &current_creds, effective_proxy.as_ref())
+                        .await?;
                     {
                         let mut entries = self.entries.lock();
                         let entry = entries.iter_mut().find(|entry| entry.id == id)
@@ -4464,8 +4511,9 @@ impl MultiTokenManager {
             if is_token_expired(&current_creds) || is_token_expiring_soon(&current_creds) {
                 let global_proxy = self.proxy.lock().clone();
                 let effective_proxy = current_creds.effective_proxy(global_proxy.as_ref());
-                let new_creds =
-                    refresh_token(&current_creds, &self.config, effective_proxy.as_ref()).await?;
+                let new_creds = self
+                    .refresh_or_note(id, &current_creds, effective_proxy.as_ref())
+                    .await?;
                 {
                     let mut entries = self.entries.lock();
                     let entry = entries.iter_mut().find(|entry| entry.id == id)
@@ -4576,9 +4624,9 @@ impl MultiTokenManager {
                 if is_token_expired(&current_creds) || is_token_expiring_soon(&current_creds) {
                     let global_proxy = self.proxy.lock().clone();
                     let effective_proxy = current_creds.effective_proxy(global_proxy.as_ref());
-                    let new_creds =
-                        refresh_token(&current_creds, &self.config, effective_proxy.as_ref())
-                            .await?;
+                    let new_creds = self
+                        .refresh_or_note(id, &current_creds, effective_proxy.as_ref())
+                        .await?;
                     {
                         let mut entries = self.entries.lock();
                         let entry = entries.iter_mut().find(|entry| entry.id == id)
@@ -5194,8 +5242,9 @@ impl MultiTokenManager {
             // 无条件调用 refresh_token
             let global_proxy = self.proxy.lock().clone();
             let effective_proxy = credentials.effective_proxy(global_proxy.as_ref());
-            let new_creds =
-                refresh_token(&credentials, &self.config, effective_proxy.as_ref()).await?;
+            let new_creds = self
+                .refresh_or_note(id, &credentials, effective_proxy.as_ref())
+                .await?;
 
             // 更新 entries 中对应凭据
             let mut entries = self.entries.lock();
@@ -7764,6 +7813,33 @@ mod tests {
         assert!(first.disabled);
         assert_eq!(first.refresh_failure_count, MAX_FAILURES_PER_CREDENTIAL);
         assert_eq!(snapshot.current_id, 2);
+    }
+
+    #[test]
+    fn note_refresh_failure_counts_and_disables_invalid_token() {
+        let manager =
+            MultiTokenManager::new(Config::default(), vec![KiroCredentials::default()], None, None, false)
+                .unwrap();
+
+        manager.note_refresh_failure(1, &anyhow::anyhow!("IdC Token 刷新失败: 400 invalid_request"));
+        let entry = manager.snapshot().entries.into_iter().find(|e| e.id == 1).unwrap();
+        assert_eq!(entry.refresh_failure_count, 1);
+        assert!(!entry.disabled);
+
+        manager.note_refresh_failure(
+            1,
+            &UpstreamRateLimitError::new(None).into(),
+        );
+        let entry = manager.snapshot().entries.into_iter().find(|e| e.id == 1).unwrap();
+        assert_eq!(entry.refresh_failure_count, 1);
+
+        let invalid = RefreshTokenInvalidError {
+            message: "invalid_grant".to_string(),
+        };
+        manager.note_refresh_failure(1, &anyhow::Error::from(invalid));
+        let entry = manager.snapshot().entries.into_iter().find(|e| e.id == 1).unwrap();
+        assert!(entry.disabled);
+        assert_eq!(entry.disabled_reason.as_deref(), Some("InvalidRefreshToken"));
     }
 
     #[tokio::test]

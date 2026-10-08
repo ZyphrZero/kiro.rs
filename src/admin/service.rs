@@ -952,6 +952,8 @@ impl AdminService {
                     balance,
                     balance_updated_at,
                     created_at: entry.created_at,
+                    region: entry.region,
+                    start_url: entry.start_url,
                 }
             })
             .collect();

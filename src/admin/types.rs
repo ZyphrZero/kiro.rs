@@ -198,6 +198,12 @@ pub struct CredentialStatusItem {
     /// 凭据添加（创建）时间（RFC3339 格式）；旧凭据缺失时为 None
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    /// SSO / Auth Region。重新登录时回填 AWS Region。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// SSO Start URL。重新登录时回填。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_url: Option<String>,
 }
 
 /// 单个凭据 metadata 字段的可展示信息。

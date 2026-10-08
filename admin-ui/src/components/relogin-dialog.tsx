@@ -111,9 +111,9 @@ export function ReloginDialog({ open, onOpenChange, credential }: ReloginDialogP
   const [callbackUrl, setCallbackUrl] = useState('')
   const [socialSession, setSocialSession] = useState<StartSocialLoginResponse | null>(null)
   const [idcSession, setIdcSession] = useState<StartIdcLoginResponse | null>(null)
-  // IdC 表单
-  const [idcRegion, setIdcRegion] = useState('us-east-1')
-  const [idcStartUrl, setIdcStartUrl] = useState('')
+  // IdC 表单：沿用该凭据上次登录写入的 Region / Start URL
+  const [idcRegion, setIdcRegion] = useState(() => credential.region?.trim() || 'us-east-1')
+  const [idcStartUrl, setIdcStartUrl] = useState(() => credential.startUrl?.trim() || '')
 
   // Manual 字段
   const [manualInput, setManualInput] = useState('')

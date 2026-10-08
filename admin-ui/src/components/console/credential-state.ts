@@ -158,14 +158,14 @@ export function getDisposition(
     }
   }
 
-  // 刷新在失败但还没到禁用阈值 —— 这是唯一能提前干预的窗口
-  if (c.refreshFailureCount > 0) {
+  // 刷新已经失败。再刷同一个 Token 通常还是 400，直接去重新登录。
+  if (c.refreshFailureCount > 0 && c.authMethod !== 'api_key') {
     return {
       state: 'refreshFailing',
       tone: 'warn',
       stateLabel: `Token 刷新失败 ${c.refreshFailureCount} 次`,
-      actionLabel: '刷新 Token',
-      action: 'refreshToken',
+      actionLabel: '重新登录',
+      action: 'relogin',
     }
   }
 

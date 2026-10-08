@@ -142,6 +142,10 @@ export interface CredentialStatusItem {
   balanceUpdatedAt?: number
   /** 凭据添加（创建）时间（RFC3339 格式）；旧凭据缺失时为 undefined */
   createdAt?: string
+  /** SSO / Auth Region，重新登录时回填 AWS Region */
+  region?: string | null
+  /** SSO Start URL，重新登录时回填 */
+  startUrl?: string | null
 }
 
 // 余额响应
