@@ -146,6 +146,9 @@ export function IdcLoginDialog({ open, onOpenChange, onSuccess, mode = 'builder-
 
         {step === 'form' && isEnterprise && (
           <div className="space-y-4 py-2">
+            <p className="rounded-lg border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+              使用工作邮箱（Microsoft Entra ID / Okta 等外部 IdP）或 Kiro 组织入口登录时，请直接选择「Kiro 账号登录」并在页面中点击 Sign in with your organization。
+            </p>
             <div className="space-y-1.5">
               <label htmlFor="idc-start-url" className="text-sm font-medium">
                 SSO Start URL

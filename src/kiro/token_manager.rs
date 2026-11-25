@@ -1544,6 +1544,19 @@ pub struct IdcReloginCredentials {
     pub provider: String,
 }
 
+pub struct ExternalIdpReloginCredentials {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at: Option<String>,
+    pub client_id: String,
+    pub token_endpoint: String,
+    pub issuer_url: String,
+    pub scopes: Option<String>,
+    pub region: Option<String>,
+    pub email: Option<String>,
+    pub provider: String,
+}
+
 /// 判断某账号的分组集合是否匹配请求所属分组（严格隔离）
 ///
 /// - `group = None`：Key 未绑定分组（含 master apiKey），匹配所有账号。
@@ -5218,6 +5231,68 @@ impl MultiTokenManager {
         self.persist_credentials()?;
         self.select_highest_priority();
         tracing::info!("凭据 #{} IdC 登录凭据已完整更新", id);
+        Ok(())
+    }
+
+    /// Replaces an existing account with the complete credential set from one external IdP login.
+    pub async fn replace_external_idp_relogin_credentials(
+        &self,
+        id: u64,
+        update: ExternalIdpReloginCredentials,
+    ) -> anyhow::Result<()> {
+        validate_refresh_token_str(&update.refresh_token)?;
+
+        if update.access_token.is_empty()
+            || update.client_id.is_empty()
+            || update.token_endpoint.is_empty()
+        {
+            anyhow::bail!("企业 SSO (external_idp) 重新登录返回的凭据不完整");
+        }
+
+        crate::kiro::model::credentials::validate_external_idp_endpoint(&update.token_endpoint)
+            .map_err(|e| anyhow::anyhow!("External IdP tokenEndpoint 被拒绝: {}", e))?;
+
+        {
+            let _guard = self.refresh_lock.lock().await;
+            let mut entries = self.entries.lock();
+            let idx = entries
+                .iter()
+                .position(|entry| entry.id == id)
+                .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
+
+            if refresh_token_duplicate_exists(&entries, &update.refresh_token, Some(idx)) {
+                anyhow::bail!("refreshToken 与其他凭据重复");
+            }
+
+            let entry = &mut entries[idx];
+            entry.credentials.access_token = Some(update.access_token);
+            entry.credentials.refresh_token = Some(update.refresh_token);
+            entry.credentials.expires_at = update.expires_at;
+            entry.credentials.auth_method = Some("external_idp".to_string());
+            entry.credentials.provider = Some(update.provider);
+            entry.credentials.client_id = Some(update.client_id);
+            entry.credentials.client_secret = None;
+            entry.credentials.token_endpoint = Some(update.token_endpoint);
+            entry.credentials.issuer_url = Some(update.issuer_url);
+            entry.credentials.scopes = update.scopes.filter(|s| !s.trim().is_empty());
+            if let Some(region) = update.region.filter(|s| !s.trim().is_empty()) {
+                entry.credentials.region = Some(region.clone());
+                entry.credentials.auth_region = Some(region);
+            }
+            if let Some(email) = update.email.filter(|s| !s.trim().is_empty()) {
+                entry.credentials.email = Some(email);
+            }
+            entry.credentials.start_url = None;
+            entry.credentials.profile_arn = None;
+            entry.credentials.kiro_api_key = None;
+
+            entry.reset_health();
+        }
+
+        self.invalidate_model_cache(id);
+        self.persist_credentials()?;
+        self.select_highest_priority();
+        tracing::info!("凭据 #{} 企业 SSO (external_idp) 凭据已完整更新", id);
         Ok(())
     }
 

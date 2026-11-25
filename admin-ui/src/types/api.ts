@@ -502,8 +502,9 @@ export type PollIdcLoginResponse =
   | { status: 'pending' }
   | { status: 'success'; credentialId: number }
   | { status: 'expired' }
+  | { status: 'redirect'; authorizeUrl: string }
 
-// Social 登录（Portal PKCE OAuth）
+// Social / Organization Portal 登录（PKCE OAuth）
 export interface StartSocialLoginRequest {
   priority?: number
   email?: string
@@ -511,10 +512,11 @@ export interface StartSocialLoginRequest {
   authEndpoint?: string
 }
 
-/** 远程访问时手动完成 Social 登录：从浏览器地址栏粘贴的回调 URL 中提取参数 */
+/** 远程访问时手动完成 Social / Organization 登录：直接提交回调 URL（兼容旧 code/state 字段） */
 export interface CompleteSocialLoginRequest {
-  code: string
-  state: string
+  callbackUrl?: string
+  code?: string
+  state?: string
   loginOption?: string
   path?: string
 }
