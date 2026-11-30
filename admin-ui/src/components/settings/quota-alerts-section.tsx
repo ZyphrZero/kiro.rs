@@ -74,7 +74,7 @@ export function QuotaAlertsSection() {
   return (
     <div className="space-y-6">
       <div className="rounded-lg border border-border bg-muted/30 p-3 text-xs leading-relaxed text-muted-foreground">
-        仅统计启用账号的订阅、有效试用和有效奖励额度，不计超额付费额度。开启 overage 的账号正常参与；达到 100% 不一定无法继续使用。
+        统计启用账号及本周期因额度耗尽暂停调度账号的订阅、有效试用和有效奖励额度，不计超额付费额度和手动或异常禁用账号。开启 overage 的账号正常参与；达到 100% 不一定无法继续使用。
         阈值人数累计计算，≥90% 包含 ≥100%。消息仅在一轮后台余额刷新结束后判断。
       </div>
       {error && <p role="alert" className="text-sm text-destructive">状态刷新失败，以下为上次结果：{extractErrorMessage(error)}</p>}
@@ -150,7 +150,12 @@ export function QuotaAlertsSection() {
 
       <SettingGroup title="账号池概况" description={`最近完整轮次：${formatTime(overview.completedAt)}（浏览器本地时间）`}>
         <div className="space-y-3 py-3 text-sm">
-          <p>启用账号：{overview.enabledAccounts} · 有效数据：{overview.validAccounts} · Overage 已开启：{overview.overageEnabled} · 状态未知：{overview.overageUnknown}</p>
+          <p>
+            {overview.quotaExceededAccounts > 0
+              ? `计入账号：${overview.enabledAccounts + overview.quotaExceededAccounts}（启用 ${overview.enabledAccounts} · 本周期耗尽 ${overview.quotaExceededAccounts}）`
+              : `启用账号：${overview.enabledAccounts}`}
+            {' · '}有效数据：{overview.validAccounts} · Overage 已开启：{overview.overageEnabled} · 状态未知：{overview.overageUnknown}
+          </p>
           <p className="font-medium">整体使用率：{overview.percentage === null ? '不可用，暂停整体判断' : `${overview.percentage.toFixed(2)}%`}</p>
           <p className="text-muted-foreground">{overview.complete ? '汇总额度' : '仅有效数据小计（非完整池统计）'}：{overview.used.toFixed(2)} / {overview.limit.toFixed(2)} credits</p>
           <div className="flex flex-wrap gap-2">
@@ -161,7 +166,7 @@ export function QuotaAlertsSection() {
             <summary className="cursor-pointer text-amber-600">查看异常或周期未知账号（{anomalies.length}）</summary>
             <ul className="mt-2 max-h-60 space-y-1 overflow-auto text-xs">
               {anomalies.map((account) => <li key={account.id}>
-                #{account.id} {account.name} — {account.status === 'valid' ? '额度周期未知' : statusLabels[account.status]} · 查询时间：{formatTime(account.queriedAt)}
+                #{account.id} {account.name}{account.quotaExceeded ? '（本周期耗尽）' : ''} — {account.status === 'valid' ? '额度周期未知' : statusLabels[account.status]} · 查询时间：{formatTime(account.queriedAt)}
               </li>)}
             </ul>
           </details>}

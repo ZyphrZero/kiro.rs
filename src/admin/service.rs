@@ -38,7 +38,10 @@ use crate::kiro::token_manager::{
 use crate::model::config::Config;
 
 use super::error::AdminServiceError;
-use super::quota_alerts::{BalanceRound, BalanceSample, QuotaAlerts};
+use super::quota_alerts::{
+    BalanceRound, BalanceSample, QuotaAlerts, UNKNOWN_CYCLE_QUOTA_EXCEEDED_MAX_SECS,
+    parse_quota_exceeded_timestamp, quota_exceeded_episode, valid_reset_timestamp,
+};
 use super::proxy_pool::{mask_proxy_url, GetUrlResult, ProxyAvailability, ProxyPoolManager};
 use super::types::{
     AccountRpmLimitConfigResponse, AccountThrottleConfigResponse, AddCredentialRequest,
@@ -159,6 +162,15 @@ struct CachedBalance {
     cached_at: f64,
     /// 缓存的余额数据
     data: BalanceResponse,
+    /// 当前生效试用/奖励额度的最早到期时间（Unix 秒）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    valid_until: Option<f64>,
+    /// 若该快照已在对应的 `QuotaExceeded` 禁用周期内采集确认，记录其 episode 标识
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed_quota_exceeded_episode: Option<String>,
+    /// 若已确认对应的 `QuotaExceeded` 耗尽周期已结束且凭据仍保持禁用，记录其 episode 标识以避免重复请求上游
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retired_quota_exceeded_episode: Option<String>,
 }
 
 fn available_models_response(
@@ -1441,16 +1453,47 @@ impl AdminService {
         }
 
         // 缓存未命中或已过期，从上游获取
-        let (balance, _) = self.fetch_balance(id).await?;
+        let pre_episode = self.current_quota_exceeded_episode(id);
+        let (balance, valid_until) = self.fetch_balance(id).await?;
+        let post_episode = self.current_quota_exceeded_episode(id);
 
-        // 更新缓存
+        // 更新缓存：若查询前后凭据始终处于同一 QuotaExceeded 周期且未跨过重置点，保留/标记禁用后确认快照
         {
+            let now_ts = Utc::now().timestamp() as f64;
             let mut cache = self.balance_cache.lock();
+            let previous = cache.get(&id);
+            let same_episode = pre_episode
+                .filter(|episode| post_episode.as_ref() == Some(episode));
+            let confirmed_quota_exceeded_episode = same_episode.as_ref().and_then(|episode| {
+                let reset_due =
+                    quota_reset_is_due(valid_reset_timestamp(balance.next_reset_at), now_ts);
+                let already_retired = previous.is_some_and(|prev| {
+                    prev.retired_quota_exceeded_episode.as_deref() == Some(episode.as_str())
+                });
+                let had_relevant_reset = previous
+                    .and_then(|prev| quota_exceeded_relevant_reset_at(prev, episode))
+                    .is_some();
+                let untouched_new_cycle = !had_relevant_reset
+                    && balance.current_usage == 0.0
+                    && balance.remaining > 0.0;
+                (!reset_due && !already_retired && !untouched_new_cycle)
+                    .then(|| episode.clone())
+            });
+            let retired_quota_exceeded_episode = same_episode.and_then(|episode| {
+                previous
+                    .filter(|prev| {
+                        prev.retired_quota_exceeded_episode.as_deref() == Some(episode.as_str())
+                    })
+                    .map(|_| episode)
+            });
             cache.insert(
                 id,
                 CachedBalance {
-                    cached_at: Utc::now().timestamp() as f64,
+                    cached_at: now_ts,
                     data: balance.clone(),
+                    valid_until,
+                    confirmed_quota_exceeded_episode,
+                    retired_quota_exceeded_episode,
                 },
             );
         }
@@ -1459,13 +1502,27 @@ impl AdminService {
         Ok(balance)
     }
 
+    fn current_quota_exceeded_episode(&self, id: u64) -> Option<String> {
+        self.token_manager
+            .snapshot()
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == id)
+            .and_then(|entry| quota_exceeded_episode(&entry))
+    }
+
     /// 从上游获取余额（无缓存）
     async fn fetch_balance(&self, id: u64) -> Result<(BalanceResponse, Option<f64>), AdminServiceError> {
         let usage = self
             .token_manager
             .get_usage_limits_for(id)
             .await
-            .map_err(|e| self.classify_balance_error(e, id))?;
+            .map_err(|e| {
+                if e.downcast_ref::<RefreshTokenInvalidError>().is_some() {
+                    self.token_manager.mark_quota_exceeded_refresh_token_invalid(id);
+                }
+                self.classify_balance_error(e, id)
+            })?;
 
         let now = Utc::now().timestamp() as f64;
         let (current_usage, usage_limit) = usage
@@ -1639,92 +1696,261 @@ impl AdminService {
         })
     }
 
-    /// 批量刷新所有非禁用凭据的余额（用于后台调度）
+    /// 批量刷新凭据余额（用于后台调度）
     ///
-    /// 串行执行以避免对上游产生瞬时高并发，每次成功的查询都会更新内存缓存
-    /// 与磁盘缓存。失败的条目不会清空旧缓存，调用方可在下次轮询时重试。
+    /// - 启用凭据每轮常规刷新；
+    /// - 因 `QuotaExceeded` 暂停调度的凭据：在本周期内仅补采一次禁用后确认快照，后续轮次直接复用封存快照计入池统计，
+    ///   直至 `valid_until`（试用/奖励到期）或 `nextResetAt`（计费周期重置）；
+    /// - 到达 `nextResetAt` 后：若开启 `quota_reset_recovery_enabled` 则探测并在额度恢复为正数时重新启用；
+    ///   若未开启自动恢复，则跨周期后自动退出池统计且不再轮询上游。
     pub async fn refresh_all_balances(&self) -> (usize, usize) {
         let mut alert_round = BalanceRound::default();
         let snapshot = self.token_manager.snapshot();
         let now_ts = Utc::now().timestamp() as f64;
         let quota_recovery_enabled = self.token_manager.quota_reset_recovery_enabled();
-        // 优先使用凭据自身缓存的上游 nextResetAt。极少数没有本地余额缓存的
-        // QuotaExceeded 凭据，才回退使用同一计费周期中其它凭据的 reset 时间。
-        // 这让到期探测按凭据进行，不会因为一个账号到期而查询全部禁用账号。
-        // 普通 UI/读取路径仍各自执行 5 分钟 TTL 校验。
-        let quota_reset_times: HashMap<u64, Option<f64>> = {
+        let (cache_snapshot, fallback_reset_at) = {
             let cache = self.balance_cache.lock();
-            let fallback = cache.values().find_map(|cached| cached.data.next_reset_at);
-            snapshot
-                .entries
-                .iter()
-                .filter(|entry| {
-                    entry.disabled && entry.disabled_reason.as_deref() == Some("QuotaExceeded")
-                })
-                .map(|entry| {
-                    let reset_at = quota_recovery_reset_at(&cache, entry.id, fallback);
-                    (entry.id, reset_at)
-                })
-                .collect()
+            let fallback = cache
+                .values()
+                .find_map(|cached| valid_reset_timestamp(cached.data.next_reset_at));
+            (cache.clone(), fallback)
         };
         let mut success = 0_usize;
         let mut failure = 0_usize;
 
         for entry in snapshot.entries.into_iter() {
-            let quota_recovery_probe = quota_recovery_enabled
-                && entry.disabled
-                && entry.disabled_reason.as_deref() == Some("QuotaExceeded")
-                && quota_reset_times
-                    .get(&entry.id)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|reset_at| quota_reset_is_due(Some(reset_at), now_ts));
-            if entry.disabled && !quota_recovery_probe {
+            if entry.disabled {
+                let Some(episode) = quota_exceeded_episode(&entry) else {
+                    continue;
+                };
+                let qe_ts = parse_quota_exceeded_timestamp(&episode);
+                let cached = cache_snapshot.get(&entry.id);
+                let relevant_reset_at =
+                    cached.and_then(|cached| quota_exceeded_relevant_reset_at(cached, &episode));
+                let recovery_reset_at = quota_recovery_reset_at(
+                    &cache_snapshot,
+                    entry.id,
+                    &episode,
+                    fallback_reset_at,
+                );
+                let retired_by_cache = cached.is_some_and(|cached| {
+                    cached.retired_quota_exceeded_episode.as_deref() == Some(episode.as_str())
+                });
+                let reset_due = quota_reset_is_due(relevant_reset_at, now_ts);
+                let unknown_cycle_expired = relevant_reset_at.is_none()
+                    && qe_ts.is_some_and(|ts| now_ts - ts >= UNKNOWN_CYCLE_QUOTA_EXCEEDED_MAX_SECS);
+                let cycle_ended = retired_by_cache || reset_due || unknown_cycle_expired;
+                let recovery_ready_in_cache = retired_by_cache
+                    && cached.is_some_and(|cached| {
+                        cached.data.remaining > 0.0
+                            || quota_reset_is_due(
+                                valid_reset_timestamp(cached.data.next_reset_at),
+                                now_ts,
+                            )
+                    });
+                let quota_recovery_probe = quota_recovery_enabled
+                    && (recovery_ready_in_cache || quota_reset_is_due(recovery_reset_at, now_ts));
+
+                if cycle_ended && !quota_recovery_probe {
+                    alert_round.retired_quota_exceeded.insert(entry.id, episode);
+                    continue;
+                }
+
+                if !cycle_ended && !quota_recovery_probe {
+                    if let Some(cached) = cached.filter(|cached| {
+                        cached.confirmed_quota_exceeded_episode.as_deref()
+                            == Some(episode.as_str())
+                            && cached
+                                .valid_until
+                                .is_none_or(|expiry| expiry.is_finite() && expiry > now_ts)
+                    }) {
+                        alert_round.balances.insert(
+                            entry.id,
+                            BalanceSample {
+                                queried_at: cached.cached_at as i64,
+                                balance: Some(cached.data.clone()),
+                                valid_until: cached.valid_until,
+                                invalid_quota: false,
+                                confirmed_quota_exceeded_at: Some(episode),
+                            },
+                        );
+                        continue;
+                    }
+                }
+
+                match self.fetch_balance(entry.id).await {
+                    Ok((balance, valid_until)) => {
+                        let queried_i64 = Utc::now().timestamp();
+                        let queried_ts = queried_i64 as f64;
+                        let untouched_new_cycle = relevant_reset_at.is_none()
+                            && balance.current_usage == 0.0
+                            && balance.remaining > 0.0;
+                        let fetched_reset_due = quota_reset_is_due(
+                            valid_reset_timestamp(balance.next_reset_at),
+                            queried_ts,
+                        );
+
+                        // 此路径只恢复此前因额度耗尽而被禁用的账号。即使超额开关
+                        // 仍为开启，也不能证明超额额度尚未耗尽；只有订阅额度在新
+                        // 计费周期恢复为正数时才重新加入调度。
+                        if (quota_recovery_probe || untouched_new_cycle)
+                            && quota_recovery_enabled
+                            && balance.remaining > 0.0
+                        {
+                            let remaining = balance.remaining;
+                            let recovered = match self.token_manager.recover_quota_exceeded(entry.id)
+                            {
+                                Ok(true) => {
+                                    tracing::info!(
+                                        credential_id = entry.id,
+                                        remaining,
+                                        "上游计费周期已重置，QuotaExceeded 凭据已恢复可用"
+                                    );
+                                    true
+                                }
+                                Ok(false) => {
+                                    tracing::debug!(
+                                        credential_id = entry.id,
+                                        "额度恢复探测期间凭据状态已变化，跳过自动恢复"
+                                    );
+                                    false
+                                }
+                                Err(error) => {
+                                    tracing::warn!(
+                                        credential_id = entry.id,
+                                        error = %error,
+                                        "额度恢复探测确认余额可用，但恢复凭据失败"
+                                    );
+                                    false
+                                }
+                            };
+                            {
+                                let mut cache = self.balance_cache.lock();
+                                cache.insert(
+                                    entry.id,
+                                    CachedBalance {
+                                        cached_at: queried_ts,
+                                        data: balance.clone(),
+                                        valid_until,
+                                        confirmed_quota_exceeded_episode: None,
+                                        retired_quota_exceeded_episode: (!recovered)
+                                            .then(|| episode.clone()),
+                                    },
+                                );
+                            }
+                            if recovered {
+                                alert_round.balances.insert(
+                                    entry.id,
+                                    BalanceSample {
+                                        queried_at: queried_i64,
+                                        balance: Some(balance),
+                                        valid_until,
+                                        invalid_quota: false,
+                                        confirmed_quota_exceeded_at: None,
+                                    },
+                                );
+                            } else {
+                                alert_round.retired_quota_exceeded.insert(entry.id, episode);
+                            }
+                        } else if cycle_ended || untouched_new_cycle || fetched_reset_due {
+                            // 耗尽所属计费周期已结束但凭据仍保持禁用（如未开启自动恢复，或上游新周期可用额度仍非正数）：
+                            // 若上游已给出未来新周期的 nextResetAt（!fetched_reset_due），持久化 retired 标记避免后续重复请求；
+                            // 若上游 nextResetAt 仍停留在过去（短暂延迟未翻篇），仅本轮排除，保留下轮探测机会。
+                            {
+                                let mut cache = self.balance_cache.lock();
+                                cache.insert(
+                                    entry.id,
+                                    CachedBalance {
+                                        cached_at: queried_ts,
+                                        data: balance,
+                                        valid_until,
+                                        confirmed_quota_exceeded_episode: None,
+                                        retired_quota_exceeded_episode: (!fetched_reset_due)
+                                            .then(|| episode.clone()),
+                                    },
+                                );
+                            }
+                            alert_round.retired_quota_exceeded.insert(entry.id, episode);
+                        } else {
+                            {
+                                let mut cache = self.balance_cache.lock();
+                                cache.insert(
+                                    entry.id,
+                                    CachedBalance {
+                                        cached_at: queried_ts,
+                                        data: balance.clone(),
+                                        valid_until,
+                                        confirmed_quota_exceeded_episode: Some(episode.clone()),
+                                        retired_quota_exceeded_episode: None,
+                                    },
+                                );
+                            }
+                            alert_round.balances.insert(
+                                entry.id,
+                                BalanceSample {
+                                    queried_at: queried_i64,
+                                    balance: Some(balance),
+                                    valid_until,
+                                    invalid_quota: false,
+                                    confirmed_quota_exceeded_at: Some(episode),
+                                },
+                            );
+                        }
+                        success += 1;
+                    }
+                    Err(e) => {
+                        tracing::warn!("后台刷新凭据 #{} 余额失败: {}", entry.id, e);
+                        if cycle_ended {
+                            alert_round.retired_quota_exceeded.insert(entry.id, episode);
+                        } else if self.current_quota_exceeded_episode(entry.id).as_deref()
+                            == Some(episode.as_str())
+                        {
+                            alert_round.balances.insert(
+                                entry.id,
+                                BalanceSample {
+                                    queried_at: Utc::now().timestamp(),
+                                    balance: None,
+                                    valid_until: None,
+                                    invalid_quota: matches!(
+                                        e,
+                                        AdminServiceError::InvalidBalance { .. }
+                                    ),
+                                    confirmed_quota_exceeded_at: Some(episode),
+                                },
+                            );
+                        }
+                        failure += 1;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
                 continue;
             }
+
             match self.fetch_balance(entry.id).await {
                 Ok((balance, valid_until)) => {
+                    let queried_i64 = Utc::now().timestamp();
                     alert_round.balances.insert(
                         entry.id,
                         BalanceSample {
-                            queried_at: Utc::now().timestamp(),
+                            queried_at: queried_i64,
                             balance: Some(balance.clone()),
                             valid_until,
                             invalid_quota: false,
+                            confirmed_quota_exceeded_at: None,
                         },
                     );
-                    // 此路径只恢复此前因额度耗尽而被禁用的账号。即使超额开关
-                    // 仍为开启，也不能证明超额额度尚未耗尽；只有订阅额度在新
-                    // 计费周期恢复为正数时才重新加入调度。
-                    let quota_recovered = quota_recovery_probe && balance.remaining > 0.0;
-                    let remaining = balance.remaining;
                     {
                         let mut cache = self.balance_cache.lock();
                         cache.insert(
                             entry.id,
                             CachedBalance {
-                                cached_at: Utc::now().timestamp() as f64,
+                                cached_at: queried_i64 as f64,
                                 data: balance,
+                                valid_until,
+                                confirmed_quota_exceeded_episode: None,
+                                retired_quota_exceeded_episode: None,
                             },
                         );
-                    }
-                    if quota_recovered {
-                        match self.token_manager.recover_quota_exceeded(entry.id) {
-                            Ok(true) => tracing::info!(
-                                credential_id = entry.id,
-                                remaining,
-                                "上游计费周期已重置，QuotaExceeded 凭据已恢复可用"
-                            ),
-                            Ok(false) => tracing::debug!(
-                                credential_id = entry.id,
-                                "额度恢复探测期间凭据状态已变化，跳过自动恢复"
-                            ),
-                            Err(error) => tracing::warn!(
-                                credential_id = entry.id,
-                                error = %error,
-                                "额度恢复探测确认余额可用，但恢复凭据失败"
-                            ),
-                        }
                     }
                     success += 1;
                 }
@@ -1737,6 +1963,7 @@ impl AdminService {
                             balance: None,
                             valid_until: None,
                             invalid_quota: matches!(e, AdminServiceError::InvalidBalance { .. }),
+                            confirmed_quota_exceeded_at: None,
                         },
                     );
                     failure += 1;
@@ -2018,6 +2245,7 @@ impl AdminService {
             proxy_temporary_direct: false,
             disabled: false, // 新添加的凭据默认启用
             disabled_reason: None,
+            quota_exceeded_at: None,
             self_heal_consecutive_rounds: 0,
             self_heal_total_count: 0,
             last_self_heal_at: None,
@@ -4764,20 +4992,43 @@ impl AdminService {
 /// `nextResetAt` 是上游 Usage Limits 响应的 Unix 秒时间戳。只有到期后才对
 /// QuotaExceeded 凭据发起一次恢复探测，避免把被禁用账号持续查询上游。
 fn quota_reset_is_due(reset_at: Option<f64>, now_ts: f64) -> bool {
-    reset_at.is_some_and(|reset_at| reset_at <= now_ts)
+    valid_reset_timestamp(reset_at).is_some_and(|reset_at| (reset_at as i64) <= now_ts as i64)
 }
 
-/// 返回某个 QuotaExceeded 凭据的恢复检查时间。优先取它自己的
-/// `nextResetAt`；只有完全没有时才使用调用方提供的同周期备用时间。
+/// 返回缓存中与本次 `QuotaExceeded` 耗尽周期相匹配的上游 `nextResetAt`；
+/// 若缓存的 `nextResetAt` 早于本次 `QuotaExceeded` 发生时间（旧周期残留缓存），返回 `None`。
+fn quota_exceeded_relevant_reset_at(cached: &CachedBalance, episode: &str) -> Option<f64> {
+    let reset_at = valid_reset_timestamp(cached.data.next_reset_at)?;
+    let confirmed_same = cached.confirmed_quota_exceeded_episode.as_deref() == Some(episode);
+    let qe_ts = parse_quota_exceeded_timestamp(episode);
+    (confirmed_same || qe_ts.is_none_or(|ts| ts < reset_at)).then_some(reset_at)
+}
+
+/// 返回某个 QuotaExceeded 凭据的恢复检查时间。优先取它自身匹配当前耗尽周期的
+/// `nextResetAt`；只有凭据自身完全没有 `nextResetAt` 缓存时才使用同池备用时间。
 fn quota_recovery_reset_at(
     cache: &HashMap<u64, CachedBalance>,
     credential_id: u64,
+    episode: &str,
     fallback: Option<f64>,
 ) -> Option<f64> {
-    cache
-        .get(&credential_id)
-        .and_then(|cached| cached.data.next_reset_at)
-        .or(fallback)
+    let cached = cache.get(&credential_id);
+    quota_exceeded_relevant_reset_at_opt(cached, episode).or_else(|| {
+        let qe_ts = parse_quota_exceeded_timestamp(episode);
+        cached
+            .is_none_or(|c| c.data.next_reset_at.is_none())
+            .then_some(fallback)
+            .flatten()
+            .and_then(|reset_at| valid_reset_timestamp(Some(reset_at)))
+            .filter(|reset_at| qe_ts.is_none_or(|ts| ts < *reset_at))
+    })
+}
+
+fn quota_exceeded_relevant_reset_at_opt(
+    cached: Option<&CachedBalance>,
+    episode: &str,
+) -> Option<f64> {
+    cached.and_then(|cached| quota_exceeded_relevant_reset_at(cached, episode))
 }
 
 fn classify_rate_limit(error: &anyhow::Error) -> Option<AdminServiceError> {
@@ -4835,12 +5086,29 @@ mod tests {
                 overage_capable: None,
                 overage_capability_raw: None,
             },
+            valid_until: None,
+            confirmed_quota_exceeded_episode: None,
+            retired_quota_exceeded_episode: None,
         };
         let cache = HashMap::from([(1, balance(Some(200.0))), (2, balance(Some(100.0)))]);
 
-        assert_eq!(quota_recovery_reset_at(&cache, 1, Some(100.0)), Some(200.0));
-        assert_eq!(quota_recovery_reset_at(&cache, 3, Some(100.0)), Some(100.0));
-        assert_eq!(quota_recovery_reset_at(&cache, 3, None), None);
+        assert_eq!(
+            quota_recovery_reset_at(&cache, 1, "1970-01-01T00:00:50Z", Some(100.0)),
+            Some(200.0)
+        );
+        assert_eq!(
+            quota_recovery_reset_at(&cache, 3, "1970-01-01T00:00:50Z", Some(100.0)),
+            Some(100.0)
+        );
+        assert_eq!(
+            quota_recovery_reset_at(&cache, 3, "1970-01-01T00:00:50Z", None),
+            None
+        );
+        // 若缓存中的 nextResetAt 早于本次 QuotaExceeded 发生时间（旧周期残留缓存），不得误判为已到期
+        assert_eq!(
+            quota_recovery_reset_at(&cache, 1, "1970-01-01T00:04:10Z", Some(100.0)),
+            None
+        );
     }
 
     #[test]
@@ -5935,5 +6203,119 @@ mod cache_metering_config_tests {
             .unwrap();
         assert_eq!(updated_mode.mode, "balanced");
         assert!(updated_mode.invert_priority);
+    }
+
+    #[tokio::test]
+    async fn refresh_all_balances_reuses_frozen_quota_exceeded_snapshot_until_reset() {
+        let cred = KiroCredentials {
+            id: Some(1),
+            email: Some("quota@example.com".to_string()),
+            ..KiroCredentials::default()
+        };
+        let manager = Arc::new(
+            MultiTokenManager::new(Config::default(), vec![cred], None, None, false).unwrap(),
+        );
+        manager.report_quota_exhausted_for_request(1, None, None);
+        let episode = manager
+            .snapshot()
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == 1)
+            .and_then(|entry| quota_exceeded_episode(&entry))
+            .unwrap();
+
+        let service = AdminService::new(manager, Vec::new());
+        let now = Utc::now().timestamp();
+
+        // 1. 仅有禁用前旧缓存（confirmed_quota_exceeded_episode = None）时，必须触发一次补采；
+        //    此测试凭据无 access_token，补采立即返回失败，池概况应标记 failed_accounts=1 并暂停整体判断
+        service.balance_cache.lock().insert(
+            1,
+            CachedBalance {
+                cached_at: (now - 60) as f64,
+                data: BalanceResponse {
+                    id: 1,
+                    subscription_title: None,
+                    current_usage: 60.0,
+                    usage_limit: 100.0,
+                    remaining: 40.0,
+                    usage_percentage: 60.0,
+                    next_reset_at: Some((now + 86400) as f64),
+                    overage_enabled: Some(false),
+                    overage_capable: Some(false),
+                    overage_capability_raw: None,
+                },
+                valid_until: None,
+                confirmed_quota_exceeded_episode: None,
+                retired_quota_exceeded_episode: None,
+            },
+        );
+        let (ok, err) = service.refresh_all_balances().await;
+        assert_eq!((ok, err), (0, 1));
+        if let Ok(alerts) = service.quota_alerts() {
+            let overview = alerts.response().overview;
+            assert_eq!(overview.quota_exceeded_accounts, 1);
+            assert_eq!(overview.failed_accounts, 1);
+            assert!(!overview.complete);
+            assert_eq!(overview.percentage, None);
+        }
+
+        // 2. 写入禁用后确认快照：refresh_all_balances 应零上游请求复用封存快照并计入池概况
+        service.balance_cache.lock().insert(
+            1,
+            CachedBalance {
+                cached_at: (now - 3600) as f64,
+                data: BalanceResponse {
+                    id: 1,
+                    subscription_title: None,
+                    current_usage: 100.0,
+                    usage_limit: 100.0,
+                    remaining: 0.0,
+                    usage_percentage: 100.0,
+                    next_reset_at: Some((now + 86400) as f64),
+                    overage_enabled: Some(false),
+                    overage_capable: Some(false),
+                    overage_capability_raw: None,
+                },
+                valid_until: None,
+                confirmed_quota_exceeded_episode: Some(episode.clone()),
+                retired_quota_exceeded_episode: None,
+            },
+        );
+        let (ok, err) = service.refresh_all_balances().await;
+        assert_eq!((ok, err), (0, 0));
+        if let Ok(alerts) = service.quota_alerts() {
+            let overview = alerts.response().overview;
+            assert_eq!(overview.enabled_accounts, 0);
+            assert_eq!(overview.quota_exceeded_accounts, 1);
+            assert!(overview.complete);
+            assert_eq!(overview.percentage, Some(100.0));
+        }
+
+        // 3. 周期中途试用/奖励到期（valid_until <= now < next_reset_at）：不得继续复用旧总额度，需触发重采
+        service
+            .balance_cache
+            .lock()
+            .get_mut(&1)
+            .unwrap()
+            .valid_until = Some((now - 1) as f64);
+        let (ok, err) = service.refresh_all_balances().await;
+        assert_eq!((ok, err), (0, 1));
+
+        // 4. 到达 next_reset_at 且未开启自动恢复（默认 false）：零上游请求自动退出新周期池统计
+        {
+            let mut cache = service.balance_cache.lock();
+            let entry = cache.get_mut(&1).unwrap();
+            entry.valid_until = None;
+            entry.data.next_reset_at = Some((now - 10) as f64);
+        }
+        let (ok, err) = service.refresh_all_balances().await;
+        assert_eq!((ok, err), (0, 0));
+        if let Ok(alerts) = service.quota_alerts() {
+            let overview = alerts.response().overview;
+            assert_eq!(overview.enabled_accounts, 0);
+            assert_eq!(overview.quota_exceeded_accounts, 0);
+            assert!(!overview.complete);
+        }
     }
 }

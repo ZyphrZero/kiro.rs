@@ -13,6 +13,7 @@ export interface QuotaAlertSettings {
 export interface QuotaAccountUsage {
   id: number
   name: string
+  quotaExceeded: boolean
   status: 'valid' | 'missing' | 'failed' | 'stale' | 'invalid'
   queriedAt: number | null
   used: number | null
@@ -39,6 +40,7 @@ export interface QuotaAlertsResponse {
   overview: {
     completedAt: number | null
     enabledAccounts: number
+    quotaExceededAccounts: number
     validAccounts: number
     overageEnabled: number
     overageUnknown: number

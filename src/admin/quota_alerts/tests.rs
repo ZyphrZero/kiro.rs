@@ -37,6 +37,7 @@ fn sample(id: u64, used: f64, limit: f64, now: i64) -> BalanceSample {
         queried_at: now,
         valid_until: None,
         invalid_quota: false,
+        confirmed_quota_exceeded_at: None,
         balance: Some(BalanceResponse {
             id,
             current_usage: used,
@@ -60,6 +61,7 @@ fn round(now: i64) -> BalanceRound {
             (2, sample(2, 500.0, 1000.0, now)),
             (3, sample(3, 10000.0, 10000.0, now)),
         ]),
+        retired_quota_exceeded: BTreeMap::new(),
     }
 }
 
@@ -676,4 +678,163 @@ async fn round_submission_does_not_wait_for_delivery_and_worker_deduplicates() {
     assert_eq!(received.lock().len(), 1);
     drop(permit);
     task.abort();
+}
+
+#[tokio::test]
+async fn quota_exceeded_account_counts_in_current_cycle_pool_once_confirmed() {
+    let alerts = create(Path::new(":memory:"));
+    let now = chrono::Utc::now().timestamp();
+    let mut pre_disable = BalanceRound {
+        completed_at: now,
+        balances: BTreeMap::from([
+            (1, sample(1, 60.0, 100.0, now)),
+            (2, sample(2, 60.0, 100.0, now)),
+        ]),
+        retired_quota_exceeded: BTreeMap::new(),
+    };
+
+    // 账号 #1 在两轮采样之间因请求触发 402 QuotaExceeded：禁用前 60/100 的旧样本不得当作有效低用量参与池计算
+    alerts.manager.report_quota_exhausted(1);
+    let episode = alerts
+        .manager
+        .snapshot()
+        .entries
+        .into_iter()
+        .find(|entry| entry.id == 1)
+        .and_then(|entry| quota_exceeded_episode(&entry))
+        .unwrap();
+    let unconfirmed_overview = alerts.overview(Some(&pre_disable), &settings(), now);
+    assert_eq!(unconfirmed_overview.enabled_accounts, 1);
+    assert_eq!(unconfirmed_overview.quota_exceeded_accounts, 1);
+    assert_eq!(unconfirmed_overview.stale_accounts, 1);
+    assert!(!unconfirmed_overview.complete);
+    assert_eq!(unconfirmed_overview.percentage, None);
+
+    // 下一轮补采确认禁用后最终快照（100/100），即使后续时间超过 max_data_age_secs（900s），封存快照在本周期内仍保持有效
+    let mut confirmed_sample = sample(1, 100.0, 100.0, now);
+    confirmed_sample.confirmed_quota_exceeded_at = Some(episode.clone());
+    let later = now + 2000;
+    pre_disable.completed_at = later;
+    pre_disable.balances.insert(1, confirmed_sample);
+    pre_disable.balances.insert(2, sample(2, 60.0, 100.0, later));
+
+    let overview = alerts.overview(Some(&pre_disable), &settings(), later);
+    assert_eq!(overview.enabled_accounts, 1);
+    assert_eq!(overview.quota_exceeded_accounts, 1);
+    assert_eq!(overview.valid_accounts, 2);
+    assert!(overview.complete);
+    assert_eq!(overview.used, 160.0);
+    assert_eq!(overview.limit, 200.0);
+    assert!((overview.percentage.unwrap() - 80.0).abs() < 1e-8);
+    assert_eq!(overview.threshold_counts, BTreeMap::from([(80, 1), (90, 1), (100, 1)]));
+    assert!(
+        overview
+            .summary()
+            .contains("计入账号：2 个（启用账号：1 个，本周期耗尽：1 个）")
+    );
+
+    let mut state = PersistentState {
+        settings: settings(),
+        ..Default::default()
+    };
+    state.settings.account.enabled = false;
+    assert_eq!(
+        candidates(&state, &overview, later),
+        vec![Candidate::Pool {
+            threshold: 80,
+            covered: vec![80],
+        }]
+    );
+
+    // 极端场景：池内最后一个账号 #2 也触发 QuotaExceeded，全部启用账号为 0 时仍应准确触发 100% 池告警
+    alerts.manager.report_quota_exhausted(2);
+    let episode_2 = alerts
+        .manager
+        .snapshot()
+        .entries
+        .into_iter()
+        .find(|entry| entry.id == 2)
+        .and_then(|entry| quota_exceeded_episode(&entry))
+        .unwrap();
+    let mut confirmed_2 = sample(2, 100.0, 100.0, later);
+    confirmed_2.confirmed_quota_exceeded_at = Some(episode_2);
+    pre_disable.balances.insert(2, confirmed_2);
+    let all_exhausted = alerts.overview(Some(&pre_disable), &settings(), later);
+    assert_eq!(all_exhausted.enabled_accounts, 0);
+    assert_eq!(all_exhausted.quota_exceeded_accounts, 2);
+    assert!(all_exhausted.complete);
+    assert!((all_exhausted.percentage.unwrap() - 100.0).abs() < 1e-8);
+    assert_eq!(
+        candidates(&state, &all_exhausted, later),
+        vec![Candidate::Pool {
+            threshold: 100,
+            covered: vec![80, 90, 100],
+        }]
+    );
+}
+
+#[tokio::test]
+async fn quota_exceeded_account_exits_pool_after_reset_and_other_reasons_stay_excluded() {
+    let alerts = create(Path::new(":memory:"));
+    let now = chrono::Utc::now().timestamp();
+    let reset_at = now + 3600;
+    alerts.manager.report_quota_exhausted(1);
+    let episode = alerts
+        .manager
+        .snapshot()
+        .entries
+        .into_iter()
+        .find(|entry| entry.id == 1)
+        .and_then(|entry| quota_exceeded_episode(&entry))
+        .unwrap();
+
+    let mut s1 = sample(1, 100.0, 100.0, now);
+    s1.confirmed_quota_exceeded_at = Some(episode.clone());
+    s1.balance.as_mut().unwrap().next_reset_at = Some(reset_at as f64);
+
+    // 跨过 next_reset_at 且未开启自动恢复（凭据仍处于 QuotaExceeded 禁用状态）：
+    // 自动退出新周期池统计，既不稀释分母也不因 Stale 阻塞整池告警
+    let mut next_cycle_round = BalanceRound {
+        completed_at: reset_at + 10,
+        balances: BTreeMap::from([
+            (1, s1),
+            (2, sample(2, 20.0, 100.0, reset_at + 10)),
+        ]),
+        retired_quota_exceeded: BTreeMap::new(),
+    };
+    let after_reset = alerts.overview(Some(&next_cycle_round), &settings(), reset_at + 10);
+    assert_eq!(after_reset.enabled_accounts, 1);
+    assert_eq!(after_reset.quota_exceeded_accounts, 0);
+    assert!(after_reset.complete);
+    assert_eq!(after_reset.used, 20.0);
+    assert_eq!(after_reset.limit, 100.0);
+    assert!((after_reset.percentage.unwrap() - 20.0).abs() < 1e-8);
+
+    // 后台刷新标记 retired_quota_exceeded 时同样排除；恢复启用后重新按新周期数据计入
+    next_cycle_round.balances.remove(&1);
+    next_cycle_round
+        .retired_quota_exceeded
+        .insert(1, episode.clone());
+    let retired_overview = alerts.overview(Some(&next_cycle_round), &settings(), reset_at + 20);
+    assert_eq!(retired_overview.enabled_accounts, 1);
+    assert_eq!(retired_overview.quota_exceeded_accounts, 0);
+    assert!(retired_overview.complete);
+
+    alerts.manager.recover_quota_exceeded(1).unwrap();
+    next_cycle_round
+        .balances
+        .insert(1, sample(1, 5.0, 100.0, reset_at + 20));
+    let recovered_overview = alerts.overview(Some(&next_cycle_round), &settings(), reset_at + 20);
+    assert_eq!(recovered_overview.enabled_accounts, 2);
+    assert_eq!(recovered_overview.quota_exceeded_accounts, 0);
+    assert_eq!(recovered_overview.used, 25.0);
+    assert_eq!(recovered_overview.limit, 200.0);
+
+    // 封禁（Suspended）与无效 Token（InvalidRefreshToken）等其它禁用原因仍保持排除
+    alerts.manager.report_quota_exhausted(1);
+    assert!(alerts.manager.mark_quota_exceeded_refresh_token_invalid(1));
+    alerts.manager.report_suspended(2);
+    let excluded_overview = alerts.overview(Some(&next_cycle_round), &settings(), reset_at + 20);
+    assert_eq!(excluded_overview.enabled_accounts, 0);
+    assert_eq!(excluded_overview.quota_exceeded_accounts, 0);
 }

@@ -25,7 +25,10 @@ use crate::kiro::token_manager::MultiTokenManager;
 use super::{AdminState, error::AdminServiceError};
 use delivery::FeishuChannel;
 use model::{AccountUsage, PoolOverview};
-pub use model::{AlertSettings, BalanceRound, BalanceSample};
+pub use model::{
+    AlertSettings, BalanceRound, BalanceSample, UNKNOWN_CYCLE_QUOTA_EXCEEDED_MAX_SECS,
+    parse_quota_exceeded_timestamp, quota_exceeded_episode, valid_reset_timestamp,
+};
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -227,9 +230,17 @@ impl QuotaAlerts {
             .snapshot()
             .entries
             .into_iter()
-            .filter(|entry| !entry.disabled)
-            .map(|entry| {
-                AccountUsage::from_sample(
+            .filter_map(|entry| {
+                let episode = if entry.disabled {
+                    let episode = quota_exceeded_episode(&entry)?;
+                    if quota_exceeded_cycle_ended(&episode, entry.id, round, now) {
+                        return None;
+                    }
+                    Some(episode)
+                } else {
+                    None
+                };
+                Some(AccountUsage::from_sample(
                     entry.id,
                     entry
                         .email
@@ -241,10 +252,11 @@ impl QuotaAlerts {
                         })
                         .take(120)
                         .collect(),
+                    episode.as_deref(),
                     round.and_then(|round| round.balances.get(&entry.id)),
                     now,
                     settings.max_data_age_secs,
-                )
+                ))
             })
             .collect();
         PoolOverview::new(accounts, settings, round.map(|round| round.completed_at))
@@ -449,6 +461,41 @@ fn read_env(name: &str) -> Result<String, String> {
         Err(std::env::VarError::NotPresent) => Ok(String::new()),
         Err(_) => Err(format!("{name} 不是有效的 Unicode 字符串")),
     }
+}
+
+fn quota_exceeded_cycle_ended(
+    episode: &str,
+    id: u64,
+    round: Option<&BalanceRound>,
+    now: i64,
+) -> bool {
+    if round.is_some_and(|round| {
+        round
+            .retired_quota_exceeded
+            .get(&id)
+            .is_some_and(|retired| retired == episode)
+    }) {
+        return true;
+    }
+    let qe_ts = parse_quota_exceeded_timestamp(episode);
+    let now_f64 = now as f64;
+    let sample = round.and_then(|round| round.balances.get(&id));
+    if let Some(balance) = sample.and_then(|sample| sample.balance.as_ref()) {
+        let confirmed_same = sample.is_some_and(|sample| {
+            sample.confirmed_quota_exceeded_at.as_deref() == Some(episode)
+        });
+        if let Some(reset_at) = valid_reset_timestamp(balance.next_reset_at) {
+            if (confirmed_same || qe_ts.is_none_or(|ts| ts < reset_at)) && (reset_at as i64) <= now
+            {
+                return true;
+            }
+            return false;
+        }
+        if confirmed_same {
+            return qe_ts.is_some_and(|ts| now_f64 - ts >= UNKNOWN_CYCLE_QUOTA_EXCEEDED_MAX_SECS);
+        }
+    }
+    qe_ts.is_some_and(|ts| now_f64 - ts >= UNKNOWN_CYCLE_QUOTA_EXCEEDED_MAX_SECS)
 }
 
 #[derive(Debug, PartialEq, Eq)]

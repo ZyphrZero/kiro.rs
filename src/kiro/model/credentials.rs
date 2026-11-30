@@ -538,6 +538,11 @@ pub struct KiroCredentials {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled_reason: Option<String>,
 
+    /// 最近一次因额度耗尽被标记为 `QuotaExceeded` 的时间（RFC3339）。
+    /// 用于跨重启判定其耗尽所属计费周期以及余额快照是否为禁用后采样。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_exceeded_at: Option<String>,
+
     /// 当前凭据连续执行自愈的轮数。成功调用后清零。
     #[serde(default, skip_serializing_if = "is_zero")]
     pub self_heal_consecutive_rounds: u32,
@@ -655,6 +660,7 @@ impl std::fmt::Debug for KiroCredentials {
             .field("proxy_auto_assigned", &self.proxy_auto_assigned)
             .field("disabled", &self.disabled)
             .field("disabled_reason", &self.disabled_reason)
+            .field("quota_exceeded_at", &self.quota_exceeded_at)
             .field(
                 "self_heal_consecutive_rounds",
                 &self.self_heal_consecutive_rounds,
@@ -1274,6 +1280,7 @@ mod tests {
             proxy_temporary_direct: false,
             disabled: false,
             disabled_reason: None,
+            quota_exceeded_at: None,
             self_heal_consecutive_rounds: 0,
             self_heal_total_count: 0,
             last_self_heal_at: None,
@@ -1554,6 +1561,7 @@ mod tests {
             proxy_temporary_direct: false,
             disabled: false,
             disabled_reason: None,
+            quota_exceeded_at: None,
             self_heal_consecutive_rounds: 0,
             self_heal_total_count: 0,
             last_self_heal_at: None,
@@ -1602,6 +1610,7 @@ mod tests {
             proxy_temporary_direct: false,
             disabled: false,
             disabled_reason: None,
+            quota_exceeded_at: None,
             self_heal_consecutive_rounds: 0,
             self_heal_total_count: 0,
             last_self_heal_at: None,
@@ -1733,6 +1742,7 @@ mod tests {
             proxy_temporary_direct: false,
             disabled: false,
             disabled_reason: None,
+            quota_exceeded_at: None,
             self_heal_consecutive_rounds: 0,
             self_heal_total_count: 0,
             last_self_heal_at: None,

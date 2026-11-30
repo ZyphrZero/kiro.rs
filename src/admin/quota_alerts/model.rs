@@ -4,6 +4,39 @@ use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
 use crate::admin::types::BalanceResponse;
+use crate::kiro::token_manager::CredentialEntrySnapshot;
+
+/// 旧版本持久化凭据缺少 `quotaExceededAt` 字段时的兼容占位标识。
+pub const LEGACY_QUOTA_EXCEEDED_EPISODE: &str = "legacy";
+
+/// 无 `nextResetAt` 元数据的 `QuotaExceeded` 凭据在池统计中的最长保留窗口（31 天，覆盖完整月度周期）。
+pub const UNKNOWN_CYCLE_QUOTA_EXCEEDED_MAX_SECS: f64 = 31.0 * 86_400.0;
+
+/// 过滤合法的上游 `nextResetAt` 时间戳（Unix 秒）。
+pub fn valid_reset_timestamp(reset_at: Option<f64>) -> Option<f64> {
+    reset_at.filter(|reset| reset.is_finite() && *reset > 0.0 && *reset < 253_402_300_800.0)
+}
+
+/// 若凭据当前因 `QuotaExceeded` 被暂停调度，返回本次耗尽周期的唯一标识。
+pub fn quota_exceeded_episode(entry: &CredentialEntrySnapshot) -> Option<String> {
+    if entry.disabled && entry.disabled_reason.as_deref() == Some("QuotaExceeded") {
+        Some(
+            entry
+                .quota_exceeded_at
+                .clone()
+                .unwrap_or_else(|| LEGACY_QUOTA_EXCEEDED_EPISODE.to_string()),
+        )
+    } else {
+        None
+    }
+}
+
+/// 解析 `QuotaExceeded` 发生时间（Unix 秒，保留毫秒精度）；`legacy` 占位返回 `None`。
+pub fn parse_quota_exceeded_timestamp(episode: &str) -> Option<f64> {
+    DateTime::parse_from_rfc3339(episode)
+        .ok()
+        .map(|dt| dt.timestamp_millis() as f64 / 1000.0)
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -77,6 +110,8 @@ impl AlertSettings {
 pub struct BalanceRound {
     pub completed_at: i64,
     pub balances: BTreeMap<u64, BalanceSample>,
+    /// 已确认耗尽所属计费周期已结束、但当前仍处于禁用状态的 `QuotaExceeded` 凭据（value 为确认时的 episode 标识）。
+    pub retired_quota_exceeded: BTreeMap<u64, String>,
 }
 
 #[derive(Clone)]
@@ -85,6 +120,8 @@ pub struct BalanceSample {
     pub balance: Option<BalanceResponse>,
     pub valid_until: Option<f64>,
     pub invalid_quota: bool,
+    /// 若该样本是在凭据进入对应 `QuotaExceeded` 状态后确认的封存快照，记录该 episode 标识。
+    pub confirmed_quota_exceeded_at: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -102,6 +139,7 @@ pub enum DataStatus {
 pub struct AccountUsage {
     pub id: u64,
     pub name: String,
+    pub quota_exceeded: bool,
     pub status: DataStatus,
     pub queried_at: Option<i64>,
     pub used: Option<f64>,
@@ -115,13 +153,16 @@ impl AccountUsage {
     pub fn from_sample(
         id: u64,
         name: String,
+        quota_exceeded_episode: Option<&str>,
         sample: Option<&BalanceSample>,
         now: i64,
         max_age: u64,
     ) -> Self {
+        let quota_exceeded = quota_exceeded_episode.is_some();
         let mut account = Self {
             id,
             name,
+            quota_exceeded,
             status: DataStatus::Missing,
             queried_at: sample.map(|sample| sample.queried_at),
             used: None,
@@ -131,6 +172,18 @@ impl AccountUsage {
             next_reset_at: None,
         };
         let Some(sample) = sample else { return account };
+        // 因 QuotaExceeded 暂停调度的账号：禁用前采集的缓存可能低于真实耗尽值，
+        // 必须等待禁用后补采确认（confirmed_quota_exceeded_at 与当前 episode 一致）。
+        let frozen_confirmed = match quota_exceeded_episode {
+            Some(episode) => {
+                if sample.confirmed_quota_exceeded_at.as_deref() != Some(episode) {
+                    account.status = DataStatus::Stale;
+                    return account;
+                }
+                true
+            }
+            None => false,
+        };
         let Some(balance) = &sample.balance else {
             account.status = if sample.invalid_quota {
                 DataStatus::Invalid
@@ -140,7 +193,7 @@ impl AccountUsage {
             return account;
         };
         if sample.queried_at > now
-            || now - sample.queried_at >= max_age as i64
+            || (!frozen_confirmed && now - sample.queried_at >= max_age as i64)
             || sample
                 .valid_until
                 .is_some_and(|expiry| !expiry.is_finite() || expiry <= now as f64)
@@ -149,10 +202,8 @@ impl AccountUsage {
             return account;
         }
         account.overage_enabled = balance.overage_enabled;
-        account.next_reset_at = balance
-            .next_reset_at
-            .filter(|reset| reset.is_finite() && *reset > 0.0 && *reset < 253_402_300_800.0)
-            .map(|reset| reset as i64);
+        account.next_reset_at =
+            valid_reset_timestamp(balance.next_reset_at).map(|reset| reset as i64);
         if account.next_reset_at.is_some_and(|reset| reset <= now) {
             account.status = DataStatus::Stale;
             account.overage_enabled = None;
@@ -186,6 +237,7 @@ impl AccountUsage {
 pub struct PoolOverview {
     pub completed_at: Option<i64>,
     pub enabled_accounts: usize,
+    pub quota_exceeded_accounts: usize,
     pub valid_accounts: usize,
     pub overage_enabled: usize,
     pub overage_unknown: usize,
@@ -238,9 +290,15 @@ impl PoolOverview {
                 (threshold, count)
             })
             .collect();
+        let quota_exceeded_accounts = accounts
+            .iter()
+            .filter(|account| account.quota_exceeded)
+            .count();
+        let enabled_accounts = accounts.len() - quota_exceeded_accounts;
         Self {
             completed_at,
-            enabled_accounts: accounts.len(),
+            enabled_accounts,
+            quota_exceeded_accounts,
             valid_accounts,
             overage_enabled: accounts
                 .iter()
@@ -299,10 +357,21 @@ impl PoolOverview {
     }
 
     pub fn summary(&self) -> String {
-        let mut text = format!(
-            "\n账号池概况\n启用账号：{} 个，其中开启 overage：{} 个，状态未知：{} 个\n",
-            self.enabled_accounts, self.overage_enabled, self.overage_unknown,
-        );
+        let mut text = if self.quota_exceeded_accounts > 0 {
+            format!(
+                "\n账号池概况\n计入账号：{} 个（启用账号：{} 个，本周期耗尽：{} 个），其中开启 overage：{} 个，状态未知：{} 个\n",
+                self.accounts.len(),
+                self.enabled_accounts,
+                self.quota_exceeded_accounts,
+                self.overage_enabled,
+                self.overage_unknown,
+            )
+        } else {
+            format!(
+                "\n账号池概况\n启用账号：{} 个，其中开启 overage：{} 个，状态未知：{} 个\n",
+                self.enabled_accounts, self.overage_enabled, self.overage_unknown,
+            )
+        };
         if let Some(percentage) = self.percentage {
             text.push_str(&format!(
                 "整体使用率：{percentage:.2}%（{:.2} / {:.2} credits）\n剩余额度：{:.2} credits\n",

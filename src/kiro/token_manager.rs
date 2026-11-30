@@ -1090,6 +1090,8 @@ struct CredentialEntry {
     disabled: bool,
     /// 禁用原因（用于区分手动禁用 vs 自动禁用，便于自愈）
     disabled_reason: Option<DisabledReason>,
+    /// 最近一次进入 QuotaExceeded 的时间（仅在 disabled && disabled_reason == QuotaExceeded 时有效）
+    quota_exceeded_at: Option<DateTime<Utc>>,
     /// API 调用成功次数
     success_count: u64,
     /// 最后一次 API 调用时间（RFC3339 格式）
@@ -1130,6 +1132,7 @@ impl CredentialEntry {
         self.refresh_failure_count = 0;
         self.disabled = false;
         self.disabled_reason = None;
+        self.quota_exceeded_at = None;
         self.throttled_until = None;
         self.account_throttle_hits = 0;
         self.account_throttle_window_start = None;
@@ -1212,6 +1215,12 @@ impl CredentialEntry {
         credentials.disabled_reason = self
             .disabled_reason
             .map(|reason| reason.as_str().to_string());
+        credentials.quota_exceeded_at =
+            if self.disabled && self.disabled_reason == Some(DisabledReason::QuotaExceeded) {
+                self.quota_exceeded_at.map(|value| value.to_rfc3339())
+            } else {
+                None
+            };
         credentials.self_heal_consecutive_rounds = self.self_heal_consecutive_rounds;
         credentials.self_heal_total_count = self.self_heal_total_count;
         credentials.last_self_heal_at = self.last_self_heal_at.map(|value| value.to_rfc3339());
@@ -1313,6 +1322,9 @@ pub struct CredentialEntrySnapshot {
     /// 禁用原因
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disabled_reason: Option<String>,
+    /// 最近一次进入 QuotaExceeded 的时间（RFC3339）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota_exceeded_at: Option<String>,
     /// 临时冷却剩余秒数（账号级 429 风控）；冷却中且 `> 0` 才返回
     #[serde(skip_serializing_if = "Option::is_none")]
     pub throttled_remaining_secs: Option<u64>,
@@ -1659,6 +1671,14 @@ impl MultiTokenManager {
                 } else {
                     None
                 };
+                let quota_exceeded_at = if disabled_reason == Some(DisabledReason::QuotaExceeded) {
+                    cred.quota_exceeded_at
+                        .as_deref()
+                        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+                        .map(|value| value.with_timezone(&Utc))
+                } else {
+                    None
+                };
                 let last_self_heal_at = cred
                     .last_self_heal_at
                     .as_deref()
@@ -1672,6 +1692,7 @@ impl MultiTokenManager {
                     refresh_failure_count: 0,
                     disabled: cred.disabled, // 从配置文件读取 disabled 状态
                     disabled_reason,
+                    quota_exceeded_at,
                     success_count: 0,
                     last_used_at: None,
                     throttled_until: None,
@@ -1706,6 +1727,7 @@ impl MultiTokenManager {
                 );
                 entry.disabled = true;
                 entry.disabled_reason = Some(DisabledReason::InvalidConfig);
+                entry.quota_exceeded_at = None;
             }
         }
 
@@ -2998,6 +3020,7 @@ impl MultiTokenManager {
                 entry.credentials.expires_at = new_expires_at;
                 entry.disabled = false;
                 entry.disabled_reason = None;
+                entry.quota_exceeded_at = None;
                 entry.refresh_failure_count = 0;
                 entry.failure_count = 0;
             }
@@ -3217,6 +3240,7 @@ impl MultiTokenManager {
             if failure_count >= MAX_FAILURES_PER_CREDENTIAL {
                 entries[entry_index].disabled = true;
                 entries[entry_index].disabled_reason = Some(DisabledReason::TooManyFailures);
+                entries[entry_index].quota_exceeded_at = None;
                 disabled_now = true;
                 tracing::error!("凭据 #{} 已连续失败 {} 次，已被禁用", id, failure_count);
 
@@ -3292,6 +3316,7 @@ impl MultiTokenManager {
             let entry = &mut entries[entry_index];
             entry.disabled = true;
             entry.disabled_reason = Some(DisabledReason::Suspended);
+            entry.quota_exceeded_at = None;
             entry.last_used_at = Some(Utc::now().to_rfc3339());
             entry.clear_self_heal_streak();
             // 设为阈值，便于在管理面板中直观看到该凭据已不可用
@@ -3360,6 +3385,7 @@ impl MultiTokenManager {
                     }
                     entry.disabled = true;
                     entry.disabled_reason = Some(DisabledReason::Suspended);
+                    entry.quota_exceeded_at = None;
                     entry.clear_self_heal_streak();
                     entry.failure_count = MAX_FAILURES_PER_CREDENTIAL;
                     entry.last_used_at = Some(Utc::now().to_rfc3339());
@@ -3476,6 +3502,7 @@ impl MultiTokenManager {
                 entry.self_heal_model = requested_model.clone();
                 entry.disabled = false;
                 entry.disabled_reason = None;
+                entry.quota_exceeded_at = None;
                 entry.failure_count = 0;
                 recovered.push((entry.id, entry.self_heal_consecutive_rounds));
             }
@@ -3536,10 +3563,12 @@ impl MultiTokenManager {
                 return self.has_available_for_request(&entries, model, group);
             }
 
+            let now = Utc::now();
             let entry = &mut entries[entry_index];
             entry.disabled = true;
             entry.disabled_reason = Some(DisabledReason::QuotaExceeded);
-            entry.last_used_at = Some(Utc::now().to_rfc3339());
+            entry.quota_exceeded_at = Some(now);
+            entry.last_used_at = Some(now.to_rfc3339());
             entry.clear_self_heal_streak();
             // 设为阈值，便于在管理面板中直观看到该凭据已不可用
             entry.failure_count = MAX_FAILURES_PER_CREDENTIAL;
@@ -3618,6 +3647,7 @@ impl MultiTokenManager {
             } else {
                 entry.disabled = true;
                 entry.disabled_reason = Some(DisabledReason::TooManyRefreshFailures);
+                entry.quota_exceeded_at = None;
                 entry.clear_self_heal_streak();
 
                 tracing::error!(
@@ -3683,6 +3713,7 @@ impl MultiTokenManager {
             entry.last_used_at = Some(Utc::now().to_rfc3339());
             entry.disabled = true;
             entry.disabled_reason = Some(DisabledReason::InvalidRefreshToken);
+            entry.quota_exceeded_at = None;
             entry.clear_self_heal_streak();
 
             tracing::error!(
@@ -3851,6 +3882,13 @@ impl MultiTokenManager {
                     proxy_url: e.credentials.proxy_url.clone(),
                     refresh_failure_count: e.refresh_failure_count,
                     disabled_reason: e.disabled_reason.map(|reason| reason.as_str().to_string()),
+                    quota_exceeded_at: if e.disabled
+                        && e.disabled_reason == Some(DisabledReason::QuotaExceeded)
+                    {
+                        e.quota_exceeded_at.map(|value| value.to_rfc3339())
+                    } else {
+                        None
+                    },
                     throttled_remaining_secs: e
                         .throttled_until
                         .and_then(|t| t.checked_duration_since(now))
@@ -3879,6 +3917,7 @@ impl MultiTokenManager {
                 .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
 
             entry.disabled = disabled;
+            entry.quota_exceeded_at = None;
             if !disabled {
                 // 启用时重置失败计数
                 entry.failure_count = 0;
@@ -4012,8 +4051,15 @@ impl MultiTokenManager {
                 .iter_mut()
                 .find(|e| e.id == id)
                 .ok_or_else(|| anyhow::anyhow!("凭据不存在: {}", id))?;
+            let already_quota_exceeded =
+                entry.disabled && entry.disabled_reason == Some(DisabledReason::QuotaExceeded);
             entry.disabled = true;
             entry.disabled_reason = Some(DisabledReason::QuotaExceeded);
+            if already_quota_exceeded {
+                entry.quota_exceeded_at.get_or_insert_with(Utc::now);
+            } else {
+                entry.quota_exceeded_at = Some(Utc::now());
+            }
             entry.clear_self_heal_streak();
         }
         self.persist_credentials()?;
@@ -4037,6 +4083,7 @@ impl MultiTokenManager {
             }
             entry.disabled = false;
             entry.disabled_reason = None;
+            entry.quota_exceeded_at = None;
             entry.failure_count = 0;
             entry.refresh_failure_count = 0;
             entry.throttled_until = None;
@@ -4048,6 +4095,34 @@ impl MultiTokenManager {
             tracing::info!("凭据 #{} 额度已恢复，重新加入调度", id);
         }
         Ok(recovered)
+    }
+
+    /// 当后台刷新或额度复查发现 `QuotaExceeded` 凭据的 refreshToken 已永久失效（`invalid_grant`）时，
+    /// 将禁用原因切换为 `InvalidRefreshToken`，避免继续轮询死凭据或将其永久阻塞在池统计中。
+    pub fn mark_quota_exceeded_refresh_token_invalid(&self, id: u64) -> bool {
+        let updated = {
+            let mut entries = self.entries.lock();
+            let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) else {
+                return false;
+            };
+            if !entry.disabled || entry.disabled_reason != Some(DisabledReason::QuotaExceeded) {
+                return false;
+            }
+            entry.disabled_reason = Some(DisabledReason::InvalidRefreshToken);
+            entry.quota_exceeded_at = None;
+            entry.clear_self_heal_streak();
+            tracing::warn!(
+                "凭据 #{} 额度复查时发现 refreshToken 已失效 (invalid_grant)，禁用原因已更新为 InvalidRefreshToken",
+                id
+            );
+            true
+        };
+        if updated {
+            if let Err(error) = self.persist_credentials() {
+                tracing::warn!("凭据 #{} 无效 Token 禁用状态持久化失败: {}", id, error);
+            }
+        }
+        updated
     }
 
     /// 是否允许在上游月度额度重置后自动恢复 QuotaExceeded 凭据。
@@ -4729,6 +4804,7 @@ impl MultiTokenManager {
                 refresh_failure_count: 0,
                 disabled: false,
                 disabled_reason: None,
+                quota_exceeded_at: None,
                 success_count: 0,
                 last_used_at: None,
                 throttled_until: None,
@@ -6882,6 +6958,13 @@ mod tests {
         .unwrap();
 
         manager.report_quota_exhausted(1);
+        let exhausted = manager
+            .snapshot()
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == 1)
+            .unwrap();
+        assert!(exhausted.quota_exceeded_at.is_some());
         assert!(manager.recover_quota_exceeded(1).unwrap());
         let first = manager
             .snapshot()
@@ -6891,6 +6974,7 @@ mod tests {
             .unwrap();
         assert!(!first.disabled);
         assert_eq!(first.disabled_reason, None);
+        assert_eq!(first.quota_exceeded_at, None);
 
         manager.report_suspended(2);
         assert!(!manager.recover_quota_exceeded(2).unwrap());
@@ -6902,6 +6986,67 @@ mod tests {
             .unwrap();
         assert!(second.disabled);
         assert_eq!(second.disabled_reason.as_deref(), Some("Suspended"));
+    }
+
+    #[test]
+    fn quota_exceeded_timestamp_persists_across_restart_and_clears_on_invalid_token() {
+        let dir = std::env::temp_dir().join(format!("kiro-qe-persist-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("credentials.json");
+        let cred = KiroCredentials {
+            id: Some(1),
+            refresh_token: Some("rt-test".repeat(8)),
+            ..KiroCredentials::default()
+        };
+        std::fs::write(&path, serde_json::to_string_pretty(&vec![cred.clone()]).unwrap()).unwrap();
+
+        let recorded_at = {
+            let manager = MultiTokenManager::new(
+                Config::default(),
+                vec![cred],
+                None,
+                Some(path.clone()),
+                true,
+            )
+            .unwrap();
+            manager.disable_quota_exceeded(1).unwrap();
+            manager.snapshot().entries[0]
+                .quota_exceeded_at
+                .clone()
+                .unwrap()
+        };
+
+        let reloaded_creds: Vec<KiroCredentials> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            reloaded_creds[0].quota_exceeded_at.as_deref(),
+            Some(recorded_at.as_str())
+        );
+
+        let restarted = MultiTokenManager::new(
+            Config::default(),
+            reloaded_creds,
+            None,
+            Some(path.clone()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            restarted.snapshot().entries[0].quota_exceeded_at.as_deref(),
+            Some(recorded_at.as_str())
+        );
+
+        assert!(restarted.mark_quota_exceeded_refresh_token_invalid(1));
+        let entry = &restarted.snapshot().entries[0];
+        assert!(entry.disabled);
+        assert_eq!(entry.disabled_reason.as_deref(), Some("InvalidRefreshToken"));
+        assert_eq!(entry.quota_exceeded_at, None);
+        let after_invalid: Vec<KiroCredentials> =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(after_invalid[0].quota_exceeded_at.is_none());
+
+        drop(restarted);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
