@@ -1147,6 +1147,9 @@ pub(crate) fn convert_request_with_purpose(
         purpose,
         &mut image_dedup,
     )?;
+    if purpose == ConversionPurpose::Generate {
+        filter_historical_tool_results(&mut history);
+    }
 
     // 5. 处理最后一条消息作为 current_message（经过 prefill 预处理，末尾必为 user）
     let last_message = messages.last().unwrap();
@@ -1515,6 +1518,49 @@ fn extract_tool_result_content(
 ///
 /// # Returns
 /// 元组：(经过验证和过滤后的 tool_result 列表, 孤立的 tool_use_id 集合)
+fn filter_historical_tool_results(history: &mut [Message]) {
+    for index in 0..history.len() {
+        let (before, current_and_after) = history.split_at_mut(index);
+        let Message::User(user) = &mut current_and_after[0] else {
+            continue;
+        };
+        let tool_results = &mut user
+            .user_input_message
+            .user_input_message_context
+            .tool_results;
+        if tool_results.is_empty() {
+            continue;
+        }
+
+        let mut pending_ids: Vec<&str> = before
+            .last()
+            .and_then(|message| match message {
+                Message::Assistant(assistant) => {
+                    assistant.assistant_response_message.tool_uses.as_ref()
+                }
+                Message::User(_) => None,
+            })
+            .into_iter()
+            .flatten()
+            .map(|tool_use| tool_use.tool_use_id.as_str())
+            .collect();
+        tool_results.retain(|result| {
+            let Some(position) = pending_ids
+                .iter()
+                .position(|tool_use_id| *tool_use_id == result.tool_use_id)
+            else {
+                tracing::warn!(
+                    tool_use_id = %result.tool_use_id,
+                    "跳过历史孤立或重复的 tool_result：紧邻的 assistant 消息中没有对应 tool_use"
+                );
+                return false;
+            };
+            pending_ids.swap_remove(position);
+            true
+        });
+    }
+}
+
 fn validate_tool_pairing(
     history: &[Message],
     tool_results: &[ToolResult],
@@ -4266,6 +4312,29 @@ mod tests {
             Some("invalid_characters")
         );
         assert_eq!(tool_use_id_mapping_reason("call-valid_123"), None);
+    }
+
+    #[test]
+    fn test_historical_orphaned_empty_tool_result_is_removed() {
+        let req = request_from_json(serde_json::json!({
+            "model": "claude-opus-5.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "no tool call"},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "", "content": "orphaned"}
+                ]},
+                {"role": "assistant", "content": "continue"},
+                {"role": "user", "content": "next"}
+            ]
+        }));
+
+        let result = convert_request(&req).unwrap();
+        assert!(result.conversation_state.history.iter().all(|message| {
+            !matches!(message, Message::User(user)
+                if !user.user_input_message.user_input_message_context.tool_results.is_empty())
+        }));
     }
 
     #[test]
