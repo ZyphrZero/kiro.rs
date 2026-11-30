@@ -6,9 +6,40 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-- 保留 Claude Code ToolSearch 的结构化 `tool_reference` 结果，并同步映射引用名与工具 schema 名；缺失引用名或当前轮未携带对应 schema 时返回明确的客户端请求错误，历史轮次在后续压缩或工具列表变更时保持透传。
-- 将 Kiro 不接受的历史工具调用 ID 确定性映射为最长 64 字符的合法 ID，并同步改写配对的 tool result；合法 ID 保持原样，避免 Claude 模型路径因点号、冒号、斜杠、空格、非 ASCII 或超长 ID 返回 `TOOL_SCHEMA_INVALID`。
-- 删除历史 user 消息中无法匹配紧邻 assistant 工具调用的孤立或重复 tool result，避免上游返回 `TOOL_USE_RESULT_MISMATCH`。
+## [0.9.11] - 2026-11-30
+
+主题：**Claude Code ToolSearch 结构化 `tool_reference` 透传、历史工具调用 ID 兼容映射，以及历史孤立或重复 `tool_result` 逐轮过滤**。本版汇总 `v0.9.10` 之后合并的 2 个 PR（#185、#186）与 1 笔边界加固提交（`594519d`），无需配置变更或数据迁移。
+
+### 🧰 Claude Code ToolSearch 结构化 `tool_reference` 透传
+
+> 来源：[PR #185](https://github.com/ZyphrZero/kiro.rs/pull/185)，提交人：[@hyzhengdl](https://github.com/hyzhengdl)，以及边界加固提交 [`594519d`](https://github.com/ZyphrZero/kiro.rs/commit/594519d)（[@ZyphrZero](https://github.com/ZyphrZero)），感谢贡献。
+
+- 保留 Claude Code 启用 MCP 工具延迟加载（`ToolSearch`）时在 `tool_result.content[]` 中返回的 `tool_reference` 结构化块，不再降级为 `[tool_reference content omitted: ...]` 占位文本或每轮回放重复输出 `WARN` 日志，并与混排的 `text`、`image` 内容块保持原有顺序。
+- `tool_reference.tool_name` 与 `tools[]` 工具定义共用同一套客户端至 Kiro 名称映射（含 `ClaudeCode` 模式内置工具名改写与超过 63 字节长工具名的确定性哈希缩短），响应流中仍通过原映射表恢复客户端工具名。
+- 提前拦截无效引用：缺少非空 `tool_name`、当前生成轮请求未携带对应工具定义、或对应工具定义因大小写不敏感去重被丢弃时，在发往上游前返回 HTTP 400 `invalid_request_error`；已进入历史轮次的 `tool_reference` 在后续 `/compact`（不携带 `tools`）或中途卸载 MCP 工具时保持原映射透传（`594519d`），避免历史引用锁死会话。
+- 将仅测试调用的 `ToolResult::success` 限定为 `#[cfg(test)]`，保持 Release 构建零警告。
+
+### 🔗 历史 `tool_use` ID 兼容映射与孤立 `tool_result` 过滤
+
+> 来源：[PR #186](https://github.com/ZyphrZero/kiro.rs/pull/186)，提交人：[@hyzhengdl](https://github.com/hyzhengdl)，感谢贡献。
+
+- 将客户端历史 `tool_use.id` 与配对的 `tool_result.tool_use_id` 统一映射为 Kiro 全模型路径均接受的交集格式：满足长度 `1–64` 且仅含 `[A-Za-z0-9_-]` 的 ID 原样保留；包含 `.`、`:`、`/`、空格、非 ASCII、空串或超过 64 字符的 ID 确定性映射为 `toolu_` 加 SHA-256 前 58 位十六进制字符（总长 64），避免上游返回 `TOOL_SCHEMA_INVALID` 或 `Invalid tool use format`。
+- 同一原始 ID 在历史 `tool_use`、配对 `tool_result`、图片 `origin` 标记及 `/v1/responses` 远程压缩回退元数据中得到一致结果；触发映射时仅记录原长度、映射后 ID 与原因分类（`empty` / `too_long` / `invalid_characters`）的 `INFO` 日志，不记录客户端原始 ID。Kiro 新生成的工具调用 ID 不受影响。
+- 在 `Generate` 路径下逐轮过滤历史 `user` 消息中的 `tool_result`，每条消息仅保留能匹配紧邻前一条 `assistant` 工具调用的首个结果，孤立或重复结果记录 `WARN` 后剔除，避免上游返回 `TOOL_USE_RESULT_MISMATCH`；远程压缩路径维持原有严格序列校验。
+
+### 🙏 本版 PR 贡献者
+
+| 贡献者 | 已合并 PR |
+| --- | --- |
+| [@hyzhengdl](https://github.com/hyzhengdl) | [#185](https://github.com/ZyphrZero/kiro.rs/pull/185)、[#186](https://github.com/ZyphrZero/kiro.rs/pull/186) |
+
+### 📦 升级说明
+
+- `Cargo.toml`、`Cargo.lock` 与 `admin-ui/package.json` 版本统一为 `0.9.11`，无新增外部依赖。
+- 无配置项或数据库结构变更，现有 `config.json`、`credentials.json`、`traces.db`、`costs.db`、`balance_cache.json` 与 `client_api_keys.json` 无需手动迁移。
+- Docker 部署拉取 `0.9.11` 或 `latest` 后重建容器；仅重启旧容器不会更新二进制。不改写已发布的 `v0.9.10` 标签或产物。
+
+完整变更：[v0.9.10...v0.9.11](https://github.com/ZyphrZero/kiro.rs/compare/v0.9.10...v0.9.11)。
 
 ## [0.9.10] - 2026-11-30
 
