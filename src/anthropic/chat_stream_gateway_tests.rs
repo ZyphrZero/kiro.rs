@@ -286,3 +286,51 @@ async fn chat_stream_streams_native_reasoning_incrementally_without_reasoning_ef
     assert_eq!(chunks.last().unwrap()["choices"][0]["finish_reason"], "stop");
     assert_eq!(text.matches("data: [DONE]").count(), 1);
 }
+
+#[tokio::test]
+async fn chat_stream_suppresses_native_reasoning_when_reasoning_effort_is_none() {
+    let fixture = fixture(Mode::GatedChatReasoning).await;
+    let gateway = Gateway::start(&fixture).await;
+    let response = gateway
+        .request(json!({ "reasoning_effort": "none" }))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.bytes_stream();
+    let mut received = Vec::new();
+
+    fixture.release_tool_arguments.notify_one();
+    receive_until(&mut body, &mut received, |text| {
+        chunks(text).iter().any(|chunk| {
+            chunk
+                .pointer("/choices/0/delta/content")
+                .and_then(serde_json::Value::as_str)
+                == Some("final answer")
+        })
+    })
+    .await;
+
+    fixture.release_tool_arguments.notify_one();
+    while let Some(chunk) = body.next().await {
+        received.extend_from_slice(&chunk.unwrap());
+    }
+    let text = std::str::from_utf8(&received).unwrap();
+    let parsed = chunks(text);
+    assert!(
+        parsed.iter().all(|chunk| {
+            chunk
+                .pointer("/choices/0/delta/reasoning_content")
+                .is_none()
+        }),
+        "reasoning_effort=none must not leak reasoning_content: {parsed:?}"
+    );
+    let content: Vec<_> = parsed
+        .iter()
+        .filter_map(|chunk| {
+            chunk
+                .pointer("/choices/0/delta/content")
+                .and_then(serde_json::Value::as_str)
+        })
+        .collect();
+    assert_eq!(content, vec!["final answer"]);
+    assert_eq!(parsed.last().unwrap()["choices"][0]["finish_reason"], "stop");
+}

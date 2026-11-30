@@ -754,11 +754,11 @@ impl KiroProvider {
                     if delay_ms > 0 {
                         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                     }
-                    last_error = Some(anyhow::anyhow!(
-                        "MCP 请求失败（账号级限流，未达冷却阈值）: {} {}",
-                        status,
-                        body
-                    ));
+                    last_error = Some(
+                        rate_limit_error
+                            .unwrap_or_else(|| UpstreamRateLimitError::new(None))
+                            .into(),
+                    );
                     continue;
                 }
                 let cooldown_secs = self

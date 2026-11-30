@@ -1016,11 +1016,6 @@ pub async fn get_models(
     .into_response()
 }
 
-/// POST /v1/messages
-///
-/// 创建消息（对话）
-
-
 /// 请求入口处对拒答回退策略的预判定结果
 enum RefusalFallbackResolution {
     None,
@@ -1114,6 +1109,9 @@ fn resolve_refusal_fallback(
     }
 }
 
+/// POST /v1/messages
+///
+/// 创建消息（对话）
 pub async fn post_messages(
     State(state): State<AppState>,
     Extension(key_ctx): Extension<KeyContext>,

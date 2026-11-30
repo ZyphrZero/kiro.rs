@@ -2400,6 +2400,8 @@ async fn gateway_refusal_fallback_streaming_and_sticky_session() {
     assert!(details.contains(&Some("CYBER: Cannot continue on 5.5.")), "{details:?}");
     assert!(details.contains(&Some("sticky_session_fallback")), "{details:?}");
     assert!(records.iter().all(|r| r.fallback_model.as_deref() == Some("claude-opus-4.8")));
+    assert!(records.iter().all(|r| r.thinking_match.as_deref() == Some("match")), "{records:?}");
+    assert!(records.iter().all(|r| r.stop_reason.as_deref() == Some("end_turn")), "{records:?}");
 }
 
 #[tokio::test]
@@ -2465,6 +2467,101 @@ async fn gateway_refusal_fallback_non_stream() {
         records[0].refusal_detail.as_deref(),
         Some("CYBER: Cannot continue on 5.5.")
     );
+    assert_eq!(records[0].stop_reason.as_deref(), Some("end_turn"));
+}
+
+#[tokio::test]
+async fn gateway_refusal_fallback_preserves_cost_ledger_metering() {
+    use crate::admin::{
+        AdminService, AdminState, ClientKeyManager, GroupManager, UsageAggregator,
+        costs::CostStore, create_admin_router,
+    };
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+    let directory = std::env::temp_dir().join(format!(
+        "kiro-costs-refusal-fallback-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let mut f = fixture(Mode::RefusalFallbackCyber).await;
+    let cost_store = CostStore::open(directory.join("costs.db")).unwrap();
+    Arc::get_mut(f.state.kiro_provider.as_mut().unwrap())
+        .unwrap()
+        .set_cost_store(cost_store.clone());
+    let provider = f.state.kiro_provider.as_ref().unwrap().clone();
+    let credential_id = provider.token_manager().snapshot().entries[0].id;
+    let mgr = RefusalFallbackManager::new(RefusalFallbackConfig {
+        enabled: true,
+        session_ttl_secs: 0,
+        ..Default::default()
+    });
+    let state = f.state.clone().with_refusal_fallback(Some(mgr));
+
+    for stream in [true, false] {
+        let resp = post_messages(
+            axum::extract::State(state.clone()),
+            Extension(key()),
+            Json(
+                serde_json::from_value(json!({
+                    "model": "claude-opus-5.5",
+                    "max_tokens": 512,
+                    "stream": stream,
+                    "messages": [{ "role": "user", "content": "hello" }]
+                }))
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = body_string(resp).await;
+    }
+    cost_store.flush().await.unwrap();
+
+    let admin = AdminState::new(
+        "fixture-admin-only",
+        AdminService::new(provider.token_manager().clone(), vec!["fixture".into()])
+            .with_kiro_provider(provider),
+        Arc::new(ClientKeyManager::new()),
+        Arc::new(UsageAggregator::new()),
+        Arc::new(TraceStore::open_in_memory().unwrap()),
+        Arc::new(GroupManager::new()),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, create_admin_router(admin)).await.unwrap();
+    });
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let now = chrono::Utc::now();
+    let report: serde_json::Value = client
+        .get(format!("{base}/costs/overview"))
+        .query(&[
+            ("from", (now - chrono::Duration::minutes(2)).to_rfc3339()),
+            ("to", (now + chrono::Duration::minutes(2)).to_rfc3339()),
+            ("credentialId", credential_id.to_string()),
+        ])
+        .header("x-api-key", "fixture-admin-only")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // 2 requests × (1 refused attempt without meteringEvent + 1 fallback attempt with 0.15 credits)
+    assert_eq!(report["totals"]["attempts"], 4, "{report}");
+    assert_eq!(report["totals"]["reportedCredits"], "0.3", "{report}");
+    assert_eq!(report["totals"]["partialMeteringCalls"], 0, "回退前后均不应误记为中断/部分计量: {report}");
+    assert_eq!(report["totals"]["missingMeteringCalls"], 2, "{report}");
+
+    server.abort();
+    let _ = server.await;
+    cost_store.shutdown().await.unwrap();
+    drop(cost_store);
+    drop(f);
+    let _ = std::fs::remove_dir_all(&directory);
 }
 
 #[tokio::test]

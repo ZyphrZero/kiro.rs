@@ -120,6 +120,10 @@ pub async fn post_chat_completions(
     Json(req): Json<ChatCompletionRequest>,
 ) -> Response {
     let want_stream = req.stream;
+    let reasoning_explicitly_disabled = req
+        .reasoning_effort
+        .as_deref()
+        .is_some_and(|e| e.trim().eq_ignore_ascii_case("none"));
     let model = req.model.clone();
     let metadata = resolve_session_metadata(req.prompt_cache_key.as_deref(), &headers);
 
@@ -139,11 +143,12 @@ pub async fn post_chat_completions(
     };
 
     // 2. Reuse the Anthropic chain with the client's streaming preference.
+    // 若客户端显式通过 reasoning_effort="none" 关闭思考，则不透传上游原生 reasoning。
     let inner = post_messages_with_native_reasoning(
         State(state.clone()),
         Extension(key_ctx),
         Json(anthropic_req),
-        want_stream,
+        want_stream && !reasoning_explicitly_disabled,
     )
     .await;
 
