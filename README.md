@@ -737,6 +737,7 @@ Kiro 上游没有原生的结构化输出字段，因此 `output_config.format =
 服务端会把 Anthropic tools 转成 Kiro 工具定义，并处理以下兼容逻辑：
 
 - 长工具名会被缩短，并在响应流中恢复原始名称。
+- 历史 `tool_use.id` 与配对的 `tool_result.tool_use_id` 采用同一映射：长度 1–64 且只含 `[A-Za-z0-9_-]` 的 ID 原样保留，其它 ID 映射为确定性的合法 ID，兼容 Kiro 不同模型路径的共同约束。
 - 孤立的 `tool_use` / `tool_result` 会被过滤或修复，避免上游因消息配对错误返回不可恢复错误。
 - tool_result 中的图片会提升到 Kiro 顶层图片字段，并走同一套图片缩放逻辑。
 

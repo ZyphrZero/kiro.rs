@@ -1347,14 +1347,15 @@ fn process_message_content(
                     }
                     "tool_result" => {
                         if let Some(tool_use_id) = block.tool_use_id {
+                            let tool_use_id = map_tool_use_id_for_kiro(tool_use_id);
                             let result_content =
                                 extract_tool_result_content(&block.content, &tool_use_id, dedup, images);
                             let is_error = block.is_error.unwrap_or(false);
 
                             let mut result = if is_error {
-                                ToolResult::error(&tool_use_id, result_content)
+                                ToolResult::error(tool_use_id, result_content)
                             } else {
-                                ToolResult::success(&tool_use_id, result_content)
+                                ToolResult::success(tool_use_id, result_content)
                             };
                             result.status =
                                 Some(if is_error { "error" } else { "success" }.to_string());
@@ -1776,6 +1777,24 @@ fn map_tool_name(name: &str, tool_name_map: &mut HashMap<String, String>) -> Str
     let short = shorten_tool_name(name);
     tool_name_map.insert(short.clone(), name.to_string());
     short
+}
+
+const TOOL_USE_ID_MAX_LEN: usize = 64;
+
+pub(crate) fn map_tool_use_id_for_kiro(id: String) -> String {
+    if !id.is_empty()
+        && id.len() <= TOOL_USE_ID_MAX_LEN
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return id;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(id.as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    format!("toolu_{}", &digest[..TOOL_USE_ID_MAX_LEN - "toolu_".len()])
 }
 
 /// 转换工具定义
@@ -2713,8 +2732,13 @@ fn convert_assistant_message(
                                         map_tool_input_to_kiro(&name, input, mode)?,
                                     )
                                 };
-                                tool_uses
-                                    .push(ToolUseEntry::new(id, mapped_name).with_input(input));
+                                tool_uses.push(
+                                    ToolUseEntry::new(
+                                        map_tool_use_id_for_kiro(id),
+                                        mapped_name,
+                                    )
+                                    .with_input(input),
+                                );
                             }
                         }
                         _ => {}
@@ -4123,6 +4147,94 @@ mod tests {
             }
         }
         assert!(found, "应该在历史中找到 tool_use");
+    }
+
+    fn converted_tool_pair_ids(result: &ConversionResult) -> (String, String) {
+        let history_id = result
+            .conversation_state
+            .history
+            .iter()
+            .find_map(|message| match message {
+                Message::Assistant(assistant) => assistant
+                    .assistant_response_message
+                    .tool_uses
+                    .as_ref()
+                    .and_then(|uses| uses.first())
+                    .map(|tool_use| tool_use.tool_use_id.clone()),
+                Message::User(_) => None,
+            })
+            .expect("history should contain a tool_use");
+        let result_id = result
+            .conversation_state
+            .current_message
+            .user_input_message
+            .user_input_message_context
+            .tool_results
+            .first()
+            .expect("current message should contain a tool_result")
+            .tool_use_id
+            .clone();
+        (history_id, result_id)
+    }
+
+    fn tool_pair_request(tool_use_id: &str) -> MessagesRequest {
+        request_from_json(serde_json::json!({
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "run"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": tool_use_id, "name": "run_code", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": tool_use_id, "content": "done"}
+                ]}
+            ],
+            "tools": [
+                {"name": "run_code", "description": "Run code",
+                 "input_schema": {"type": "object", "properties": {}}}
+            ]
+        }))
+    }
+
+    #[test]
+    fn test_invalid_tool_use_id_is_mapped_consistently() {
+        let original = "call.with:invalid/字符 space";
+        let result = convert_request(&tool_pair_request(original)).unwrap();
+        let (tool_use_id, tool_result_id) = converted_tool_pair_ids(&result);
+
+        assert_eq!(tool_use_id, tool_result_id);
+        assert_ne!(tool_use_id, original);
+        assert!(!tool_use_id.is_empty() && tool_use_id.len() <= 64);
+        assert!(
+            tool_use_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')),
+            "mapped ID contains an unsupported byte: {tool_use_id}"
+        );
+    }
+
+    #[test]
+    fn test_oversized_tool_use_id_is_mapped_but_valid_id_is_unchanged() {
+        let oversized = "x".repeat(65);
+        let oversized_result = convert_request(&tool_pair_request(&oversized)).unwrap();
+        let (mapped_use, mapped_result) = converted_tool_pair_ids(&oversized_result);
+        assert_eq!(mapped_use, mapped_result);
+        assert_ne!(mapped_use, oversized);
+        assert!(mapped_use.len() <= 64);
+
+        let valid = "toolu-valid_123";
+        let valid_result = convert_request(&tool_pair_request(valid)).unwrap();
+        let (valid_use, valid_result) = converted_tool_pair_ids(&valid_result);
+        assert_eq!(valid_use, valid);
+        assert_eq!(valid_result, valid);
+    }
+
+    #[test]
+    fn test_distinct_invalid_tool_use_ids_have_distinct_mappings() {
+        let first = map_tool_use_id_for_kiro("call.one".to_string());
+        let second = map_tool_use_id_for_kiro("call:one".to_string());
+        assert_ne!(first, second);
     }
 
     #[test]

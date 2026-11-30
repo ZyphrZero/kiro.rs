@@ -19,7 +19,9 @@ use uuid::Uuid;
 use crate::kiro::model::requests::kiro::KiroRequest;
 use crate::token;
 
-use super::super::converter::{ConversionPurpose, convert_request_with_purpose};
+use super::super::converter::{
+    ConversionPurpose, convert_request_with_purpose, map_tool_use_id_for_kiro,
+};
 use super::super::handlers::{
     NonStreamExecutionError, UsageRecordHook, execute_non_stream_request, map_provider_error,
     new_non_stream_request_tracer,
@@ -429,7 +431,7 @@ fn terminal_tool_uses(content: &Value) -> Vec<(String, String)> {
         .filter(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
         .filter_map(|block| {
             Some((
-                block.get("id")?.as_str()?.to_string(),
+                map_tool_use_id_for_kiro(block.get("id")?.as_str()?.to_string()),
                 block.get("name")?.as_str()?.to_string(),
             ))
         })
@@ -861,6 +863,21 @@ mod tests {
         let mut usage = CompactionUsage::default();
         usage.add(&parsed);
         validate(parsed, usage.into_json())
+    }
+
+    #[test]
+    fn historical_tool_names_use_kiro_compatible_call_ids() {
+        let messages = vec![Message {
+            role: "assistant".to_string(),
+            content: json!([
+                {"type": "tool_use", "id": "call.with.dot", "name": "Read", "input": {}}
+            ]),
+        }];
+
+        let names = historical_tool_names(&messages);
+        let mapped = map_tool_use_id_for_kiro("call.with.dot".to_string());
+        assert_eq!(names.get(&mapped).map(String::as_str), Some("Read"));
+        assert!(!names.contains_key("call.with.dot"));
     }
 
     #[test]

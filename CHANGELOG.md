@@ -6,6 +6,9 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+- 将 Kiro 不接受的历史工具调用 ID 确定性映射为最长 64 字符的合法 ID，并同步改写配对的 tool result；合法 ID 保持原样，避免 Claude 模型路径因点号、冒号、斜杠、空格、非 ASCII 或超长 ID 返回 `TOOL_SCHEMA_INVALID`。
+- 删除历史 user 消息中无法匹配紧邻 assistant 工具调用的孤立或重复 tool result，避免上游返回 `TOOL_USE_RESULT_MISMATCH`。
+
 ## [0.9.10] - 2026-11-30
 
 主题：**预付账号成本账本、内容过滤拒答自动回退、请求日志三段式思考一致性追踪、账号级 429 冷却次数阈值、首字延迟与 OpenAI 流式原生推理优化、本周期耗尽账号计入池告警，以及管理接口域名与 Kiro 版本兼容修复**。本版汇总 `v0.9.9` 之后合并的 9 个 PR（#171、#172、#173、#174、#175、#176、#177、#181、#184）与 2 笔直接修复提交（`2ba7743`、`33e01a9`）。新增功能开关默认保持兼容，数据库与缓存文件自动兼容旧结构。
