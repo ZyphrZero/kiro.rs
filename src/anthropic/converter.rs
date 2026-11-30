@@ -1781,13 +1781,23 @@ fn map_tool_name(name: &str, tool_name_map: &mut HashMap<String, String>) -> Str
 
 const TOOL_USE_ID_MAX_LEN: usize = 64;
 
-pub(crate) fn map_tool_use_id_for_kiro(id: String) -> String {
-    if !id.is_empty()
-        && id.len() <= TOOL_USE_ID_MAX_LEN
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+fn tool_use_id_mapping_reason(id: &str) -> Option<&'static str> {
+    if id.is_empty() {
+        Some("empty")
+    } else if id.len() > TOOL_USE_ID_MAX_LEN {
+        Some("too_long")
+    } else if !id
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
     {
+        Some("invalid_characters")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn map_tool_use_id_for_kiro(id: String) -> String {
+    if tool_use_id_mapping_reason(&id).is_none() {
         return id;
     }
 
@@ -2732,12 +2742,19 @@ fn convert_assistant_message(
                                         map_tool_input_to_kiro(&name, input, mode)?,
                                     )
                                 };
+                                let original_length = id.len();
+                                let mapping_reason = tool_use_id_mapping_reason(&id);
+                                let tool_use_id = map_tool_use_id_for_kiro(id);
+                                if let Some(reason) = mapping_reason {
+                                    tracing::info!(
+                                        original_length,
+                                        mapped_tool_use_id = %tool_use_id,
+                                        reason,
+                                        "历史 tool_use ID 已映射为 Kiro 兼容格式"
+                                    );
+                                }
                                 tool_uses.push(
-                                    ToolUseEntry::new(
-                                        map_tool_use_id_for_kiro(id),
-                                        mapped_name,
-                                    )
-                                    .with_input(input),
+                                    ToolUseEntry::new(tool_use_id, mapped_name).with_input(input),
                                 );
                             }
                         }
@@ -4235,6 +4252,20 @@ mod tests {
         let first = map_tool_use_id_for_kiro("call.one".to_string());
         let second = map_tool_use_id_for_kiro("call:one".to_string());
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn test_tool_use_id_mapping_reason_classification() {
+        assert_eq!(tool_use_id_mapping_reason(""), Some("empty"));
+        assert_eq!(
+            tool_use_id_mapping_reason(&"x".repeat(65)),
+            Some("too_long")
+        );
+        assert_eq!(
+            tool_use_id_mapping_reason("call.with.dot"),
+            Some("invalid_characters")
+        );
+        assert_eq!(tool_use_id_mapping_reason("call-valid_123"), None);
     }
 
     #[test]
