@@ -1138,6 +1138,10 @@ pub(crate) fn convert_request_with_purpose(
     // 图片去重集合由历史和当前消息共用：同一张图只在第一次出现时发原图，
     // 每条消息第一次出现时就是最终形态，进了历史以后不再变（上游按内容前缀缓存）。
     let mut image_dedup = ImageDedup::new();
+    let available_tool_names: std::collections::HashSet<String> = tools
+        .iter()
+        .map(|tool| tool.tool_specification.name.clone())
+        .collect();
     let mut history = build_history(
         req,
         messages,
@@ -1146,13 +1150,19 @@ pub(crate) fn convert_request_with_purpose(
         tool_compatibility_mode,
         purpose,
         &mut image_dedup,
+        &available_tool_names,
     )?;
 
     // 5. 处理最后一条消息作为 current_message（经过 prefill 预处理，末尾必为 user）
     let last_message = messages.last().unwrap();
     let mut images = Vec::new();
-    let (mut text_content, tool_results) =
-        process_message_content(&last_message.content, &mut image_dedup, &mut images)?;
+    let (mut text_content, tool_results) = process_message_content(
+        &last_message.content,
+        &mut image_dedup,
+        &mut images,
+        &available_tool_names,
+        tool_compatibility_mode,
+    )?;
 
     // 8. 验证并过滤 tool_use/tool_result 配对
     let validated_tool_results = if purpose != ConversionPurpose::Generate {
@@ -1302,6 +1312,8 @@ fn process_message_content(
     content: &serde_json::Value,
     dedup: &mut ImageDedup,
     images: &mut Vec<KiroImage>,
+    available_tool_names: &std::collections::HashSet<String>,
+    mode: ToolCompatibilityMode,
 ) -> Result<(String, Vec<ToolResult>), ConversionError> {
     let mut text_parts = Vec::new();
     let mut tool_results = Vec::new();
@@ -1347,19 +1359,22 @@ fn process_message_content(
                     }
                     "tool_result" => {
                         if let Some(tool_use_id) = block.tool_use_id {
-                            let result_content =
-                                extract_tool_result_content(&block.content, &tool_use_id, dedup, images);
+                            let result_content = extract_tool_result_content(
+                                &block.content,
+                                &tool_use_id,
+                                dedup,
+                                images,
+                                available_tool_names,
+                                mode,
+                            )?;
                             let is_error = block.is_error.unwrap_or(false);
-
-                            let mut result = if is_error {
-                                ToolResult::error(&tool_use_id, result_content)
-                            } else {
-                                ToolResult::success(&tool_use_id, result_content)
-                            };
-                            result.status =
-                                Some(if is_error { "error" } else { "success" }.to_string());
-
-                            tool_results.push(result);
+                            let status = if is_error { "error" } else { "success" };
+                            tool_results.push(ToolResult {
+                                tool_use_id,
+                                content: result_content,
+                                status: Some(status.to_string()),
+                                is_error,
+                            });
                         }
                     }
                     // assistant 侧的块，在 assistant 消息里处理
@@ -1448,59 +1463,116 @@ fn extract_kiro_image(
     ImageOutcome::Attached(images.len())
 }
 
-/// 提取工具结果内容
+/// 提取工具结果内容。
 ///
-/// Text elements stay as tool_result text; blocks with `type=="image"` are extracted into a `KiroImage`
-/// and lifted to the top-level `images` (Amazon Q's `ToolResult` has no image field, so images can only go through the top-level channel).
-/// The text records where each image went ("[image #N attached to this message]", N = position in the
-/// message's images list) so the model can tell which tool produced which image.
+/// Text elements stay as tool_result text; images are lifted to the message-level image list.
+/// Claude Code ToolSearch results retain their structured `tool_reference`, while the referenced
+/// name follows the same client-to-Kiro mapping as the corresponding tool definition.
 fn extract_tool_result_content(
     content: &Option<serde_json::Value>,
     tool_use_id: &str,
     dedup: &mut ImageDedup,
     images: &mut Vec<KiroImage>,
-) -> String {
-    match content {
-        Some(serde_json::Value::String(s)) => s.clone(),
-        Some(serde_json::Value::Array(arr)) => {
-            let origin = format!("tool result {tool_use_id}");
-            let mut parts = Vec::new();
-            for item in arr {
-                let item_type = item.get("type").and_then(|v| v.as_str());
-                match item_type {
-                    Some("image") => {
-                        let outcome = match serde_json::from_value::<ContentBlock>(item.clone())
-                            .ok()
-                            .and_then(|b| b.source)
-                        {
-                            Some(source) => extract_kiro_image(&source, &origin, dedup, images),
-                            None => ImageOutcome::Unsupported(
-                                "[image omitted: the image block has no source]".to_string(),
-                            ),
-                        };
-                        parts.push(match outcome {
-                            ImageOutcome::Attached(n) => {
-                                format!("[image #{n} attached to this message]")
-                            }
-                            ImageOutcome::Omitted(text) | ImageOutcome::Unsupported(text) => text,
-                        });
+    available_tool_names: &std::collections::HashSet<String>,
+    mode: ToolCompatibilityMode,
+) -> Result<Vec<serde_json::Map<String, serde_json::Value>>, ConversionError> {
+    let text_content = |text: String| {
+        let mut map = serde_json::Map::new();
+        map.insert("text".to_string(), serde_json::Value::String(text));
+        vec![map]
+    };
+    let Some(serde_json::Value::Array(items)) = content else {
+        return Ok(text_content(match content {
+            Some(serde_json::Value::String(text)) => text.clone(),
+            Some(value) => value.to_string(),
+            None => String::new(),
+        }));
+    };
+
+    let origin = format!("tool result {tool_use_id}");
+    let mut result = Vec::new();
+    let mut text_parts = Vec::new();
+    for item in items {
+        match item.get("type").and_then(|value| value.as_str()) {
+            Some("image") => {
+                let outcome = match serde_json::from_value::<ContentBlock>(item.clone())
+                    .ok()
+                    .and_then(|block| block.source)
+                {
+                    Some(source) => extract_kiro_image(&source, &origin, dedup, images),
+                    None => ImageOutcome::Unsupported(
+                        "[image omitted: the image block has no source]".to_string(),
+                    ),
+                };
+                text_parts.push(match outcome {
+                    ImageOutcome::Attached(index) => {
+                        format!("[image #{index} attached to this message]")
                     }
-                    Some("text") | None => {
-                        if let Some(text) = item.get("text").and_then(|v| v.as_str()) {
-                            parts.push(text.to_string());
-                        }
-                    }
-                    Some(other) => {
-                        tracing::warn!(block_type = other, "tool_result 里有 Kiro 不支持的内容块，留占位文字");
-                        parts.push(unsupported_block_placeholder(item));
-                    }
+                    ImageOutcome::Omitted(text) | ImageOutcome::Unsupported(text) => text,
+                });
+            }
+            Some("text") | None => {
+                if let Some(text) = item.get("text").and_then(|value| value.as_str()) {
+                    text_parts.push(text.to_string());
                 }
             }
-            parts.join("\n")
+            Some("tool_reference") => {
+                push_tool_result_text(&mut result, &mut text_parts);
+                let tool_name = item
+                    .get("tool_name")
+                    .and_then(|value| value.as_str())
+                    .filter(|name| !name.is_empty())
+                    .ok_or_else(|| {
+                        ConversionError::UnsupportedToolMapping(
+                            "tool_reference 缺少非空 tool_name".to_string(),
+                        )
+                    })?;
+                let mapped_name = mapped_tool_name(tool_name, mode);
+                if !available_tool_names.contains(&mapped_name) {
+                    return Err(ConversionError::UnsupportedToolMapping(format!(
+                        "tool_reference 引用的工具 {tool_name} 没有随当前请求提供工具定义"
+                    )));
+                }
+                let mut reference = item.as_object().cloned().ok_or_else(|| {
+                    ConversionError::UnsupportedToolMapping(
+                        "tool_reference 必须是 JSON object".to_string(),
+                    )
+                })?;
+                reference.insert(
+                    "tool_name".to_string(),
+                    serde_json::Value::String(mapped_name),
+                );
+                result.push(reference);
+            }
+            Some(other) => {
+                tracing::warn!(
+                    block_type = other,
+                    "tool_result 里有 Kiro 不支持的内容块，留占位文字"
+                );
+                text_parts.push(unsupported_block_placeholder(item));
+            }
         }
-        Some(v) => v.to_string(),
-        None => String::new(),
     }
+    push_tool_result_text(&mut result, &mut text_parts);
+    if result.is_empty() {
+        return Ok(text_content(String::new()));
+    }
+    Ok(result)
+}
+
+fn push_tool_result_text(
+    result: &mut Vec<serde_json::Map<String, serde_json::Value>>,
+    text_parts: &mut Vec<String>,
+) {
+    if text_parts.is_empty() {
+        return;
+    }
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "text".to_string(),
+        serde_json::Value::String(std::mem::take(text_parts).join("\n")),
+    );
+    result.push(map);
 }
 
 /// 验证并过滤 tool_use/tool_result 配对
@@ -1814,6 +1886,19 @@ fn map_client_tool_name_to_kiro(
         return kiro_name.to_string();
     }
     map_tool_name(name, tool_name_map)
+}
+
+fn mapped_tool_name(name: &str, mode: ToolCompatibilityMode) -> String {
+    if is_claude_code_mode(mode)
+        && let Some(kiro_name) = claude_code_tool_name_to_kiro(name)
+    {
+        return kiro_name.to_string();
+    }
+    if name.len() > TOOL_NAME_MAX_LEN {
+        shorten_tool_name(name)
+    } else {
+        name.to_string()
+    }
 }
 
 fn optional_number(value: &serde_json::Value) -> Option<i64> {
@@ -2449,6 +2534,7 @@ fn build_history(
     mode: ToolCompatibilityMode,
     purpose: ConversionPurpose,
     image_dedup: &mut ImageDedup,
+    available_tool_names: &std::collections::HashSet<String>,
 ) -> Result<Vec<Message>, ConversionError> {
     let mut history = Vec::new();
 
@@ -2531,7 +2617,13 @@ fn build_history(
         } else if msg.role == "assistant" {
             // 先处理累积的 user 消息
             if !user_buffer.is_empty() {
-                let merged_user = merge_user_messages(&user_buffer, model_id, image_dedup)?;
+                let merged_user = merge_user_messages(
+                    &user_buffer,
+                    model_id,
+                    image_dedup,
+                    available_tool_names,
+                    mode,
+                )?;
                 history.push(Message::User(merged_user));
                 user_buffer.clear();
             }
@@ -2578,6 +2670,8 @@ fn merge_user_messages(
     messages: &[&super::types::Message],
     model_id: &str,
     dedup: &mut ImageDedup,
+    available_tool_names: &std::collections::HashSet<String>,
+    mode: ToolCompatibilityMode,
 ) -> Result<HistoryUserMessage, ConversionError> {
     let mut content_parts = Vec::new();
     // 图片按合并后的整条消息编号，tool_result 里的 "[image #N ...]" 指这里的第 N 张
@@ -2585,7 +2679,13 @@ fn merge_user_messages(
     let mut all_tool_results = Vec::new();
 
     for msg in messages {
-        let (text, tool_results) = process_message_content(&msg.content, dedup, &mut all_images)?;
+        let (text, tool_results) = process_message_content(
+            &msg.content,
+            dedup,
+            &mut all_images,
+            available_tool_names,
+            mode,
+        )?;
         if !text.is_empty() {
             content_parts.push(text);
         }
@@ -4880,6 +4980,205 @@ mod tests {
             tr[0].content[0].get("text").and_then(|v| v.as_str()),
             Some("file content"),
             "text-only tool_result content should be preserved as-is"
+        );
+    }
+
+    #[test]
+    fn test_tool_reference_preserves_mapped_tool_name() {
+        let long_tool_name =
+            "mcp__plugin_very_long_server_name__extremely_long_tool_name_exceeds_63";
+        let req = request_from_json(serde_json::json!({
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "load the tool"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tool-search-1", "name": "ToolSearch",
+                     "input": {"query": format!("select:{long_tool_name}")}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tool-search-1", "content": [
+                        {"type": "tool_reference", "tool_name": long_tool_name}
+                    ]}
+                ]}
+            ],
+            "tools": [
+                {"name": "ToolSearch", "description": "Find tools",
+                 "input_schema": {"type": "object", "properties": {}}},
+                {"name": long_tool_name, "description": "Target tool",
+                 "input_schema": {"type": "object", "properties": {}}}
+            ]
+        }));
+
+        let result = convert_request(&req).unwrap();
+        let mapped_name = result
+            .tool_name_map
+            .iter()
+            .find_map(|(mapped, original)| (original == long_tool_name).then_some(mapped))
+            .expect("long tool name should be mapped");
+        let context = &result
+            .conversation_state
+            .current_message
+            .user_input_message
+            .user_input_message_context;
+        assert!(context.tools.iter().any(|tool| {
+            tool.tool_specification.name == *mapped_name
+        }));
+        assert_eq!(
+            context.tool_results[0].content,
+            vec![serde_json::Map::from_iter([
+                ("type".to_string(), serde_json::json!("tool_reference")),
+                ("tool_name".to_string(), serde_json::json!(mapped_name)),
+            ])]
+        );
+    }
+
+    #[test]
+    fn test_tool_reference_requires_declared_tool_schema() {
+        let req = request_from_json(serde_json::json!({
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "load the tool"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tool-search-1", "name": "ToolSearch",
+                     "input": {"query": "select:missing_tool"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tool-search-1", "content": [
+                        {"type": "tool_reference", "tool_name": "missing_tool"}
+                    ]}
+                ]}
+            ],
+            "tools": [
+                {"name": "ToolSearch", "description": "Find tools",
+                 "input_schema": {"type": "object", "properties": {}}}
+            ]
+        }));
+
+        let error = convert_request(&req).unwrap_err();
+        assert!(
+            error.to_string().contains("missing_tool")
+                && error.to_string().contains("工具定义"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_tool_reference_requires_tool_name() {
+        let req = request_from_json(serde_json::json!({
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "load the tool"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tool-search-1", "name": "ToolSearch",
+                     "input": {"query": "anything"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tool-search-1", "content": [
+                        {"type": "tool_reference"}
+                    ]}
+                ]}
+            ],
+            "tools": [
+                {"name": "ToolSearch", "description": "Find tools",
+                 "input_schema": {"type": "object", "properties": {}}}
+            ]
+        }));
+
+        let error = convert_request(&req).unwrap_err();
+        assert!(error.to_string().contains("tool_name"), "{error}");
+    }
+
+    #[test]
+    fn test_tool_reference_rejects_case_duplicate_dropped_schema() {
+        let req = request_from_json(serde_json::json!({
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "load the tool"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tool-search-1", "name": "ToolSearch",
+                     "input": {"query": "select:case_tool"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tool-search-1", "content": [
+                        {"type": "tool_reference", "tool_name": "case_tool"}
+                    ]}
+                ]}
+            ],
+            "tools": [
+                {"name": "CASE_TOOL", "description": "Kept schema",
+                 "input_schema": {"type": "object", "properties": {"kept": {"type": "string"}}}},
+                {"name": "case_tool", "description": "Dropped schema",
+                 "input_schema": {"type": "object", "properties": {"dropped": {"type": "string"}}}}
+            ]
+        }));
+
+        let error = convert_request(&req).unwrap_err();
+        assert!(error.to_string().contains("case_tool"), "{error}");
+    }
+
+    #[test]
+    fn test_historical_builtin_tool_reference_preserves_mixed_content_order() {
+        let req = request_from_json(serde_json::json!({
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "load Read"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tool-search-1", "name": "ToolSearch",
+                     "input": {"query": "select:Read"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tool-search-1", "content": [
+                        {"type": "text", "text": "before"},
+                        {"type": "tool_reference", "tool_name": "Read"},
+                        {"type": "image", "source": {
+                            "type": "base64", "media_type": "image/png", "data": TINY_PNG_B64
+                        }},
+                        {"type": "text", "text": "after"}
+                    ]}
+                ]},
+                {"role": "assistant", "content": "loaded"},
+                {"role": "user", "content": "continue"}
+            ],
+            "tools": [
+                {"name": "ToolSearch", "description": "Find tools",
+                 "input_schema": {"type": "object", "properties": {}}},
+                {"name": "Read", "description": "Read files",
+                 "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}}}
+            ]
+        }));
+
+        let result = convert_request(&req).unwrap();
+        let tool_result = result
+            .conversation_state
+            .history
+            .iter()
+            .find_map(|message| match message {
+                Message::User(user) => user
+                    .user_input_message
+                    .user_input_message_context
+                    .tool_results
+                    .first(),
+                Message::Assistant(_) => None,
+            })
+            .expect("historical ToolSearch result should be preserved");
+        assert_eq!(
+            tool_result.content,
+            vec![
+                serde_json::Map::from_iter([("text".to_string(), serde_json::json!("before"))]),
+                serde_json::Map::from_iter([
+                    ("type".to_string(), serde_json::json!("tool_reference")),
+                    ("tool_name".to_string(), serde_json::json!("read_file")),
+                ]),
+                serde_json::Map::from_iter([(
+                    "text".to_string(),
+                    serde_json::json!("[image #1 attached to this message]\nafter"),
+                )]),
+            ]
         );
     }
 

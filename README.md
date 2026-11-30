@@ -739,6 +739,7 @@ Kiro 上游没有原生的结构化输出字段，因此 `output_config.format =
 - 长工具名会被缩短，并在响应流中恢复原始名称。
 - 孤立的 `tool_use` / `tool_result` 会被过滤或修复，避免上游因消息配对错误返回不可恢复错误。
 - tool_result 中的图片会提升到 Kiro 顶层图片字段，并走同一套图片缩放逻辑。
+- Claude Code ToolSearch 返回的 `tool_reference` 会保留为结构化 tool result，并与对应工具定义使用同一个名称映射；引用缺少 `tool_name` 或当前请求未携带对应 schema 时返回客户端请求错误。
 
 可运行忽略的真实上游测试验证当前凭据与模型：设置 `KIRO_RS_LIVE_CONFIG`、`KIRO_RS_LIVE_CREDENTIALS` 为已有配置/凭据文件路径，设置 `KIRO_RS_LIVE_MODEL`，再运行 `cargo test live_tool_modes_preserve_input_and_measure_streaming_without_execution -- --ignored --nocapture`。该测试直接连接 Kiro，不经 Magpie，会消耗真实上游额度；凭据刷新仅在内存中进行，不修改配置/凭据文件，也不执行模型返回的工具。不要为此开启会记录请求头和请求体的全量 debug 日志。
 

@@ -79,6 +79,7 @@ fn is_false(b: &bool) -> bool {
 
 impl ToolResult {
     /// 创建成功的工具结果
+    #[cfg(test)]
     pub fn success(tool_use_id: impl Into<String>, content: impl Into<String>) -> Self {
         let mut map = serde_json::Map::new();
         map.insert(
