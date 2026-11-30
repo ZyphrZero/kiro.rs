@@ -1152,6 +1152,9 @@ pub(crate) fn convert_request_with_purpose(
         &mut image_dedup,
         &available_tool_names,
     )?;
+    if purpose == ConversionPurpose::Generate {
+        filter_historical_tool_results(&mut history);
+    }
 
     // 5. 处理最后一条消息作为 current_message（经过 prefill 预处理，末尾必为 user）
     let last_message = messages.last().unwrap();
@@ -1359,6 +1362,7 @@ fn process_message_content(
                     }
                     "tool_result" => {
                         if let Some(tool_use_id) = block.tool_use_id {
+                            let tool_use_id = map_tool_use_id_for_kiro(tool_use_id);
                             let result_content = extract_tool_result_content(
                                 &block.content,
                                 &tool_use_id,
@@ -1586,6 +1590,49 @@ fn push_tool_result_text(
 ///
 /// # Returns
 /// 元组：(经过验证和过滤后的 tool_result 列表, 孤立的 tool_use_id 集合)
+fn filter_historical_tool_results(history: &mut [Message]) {
+    for index in 0..history.len() {
+        let (before, current_and_after) = history.split_at_mut(index);
+        let Message::User(user) = &mut current_and_after[0] else {
+            continue;
+        };
+        let tool_results = &mut user
+            .user_input_message
+            .user_input_message_context
+            .tool_results;
+        if tool_results.is_empty() {
+            continue;
+        }
+
+        let mut pending_ids: Vec<&str> = before
+            .last()
+            .and_then(|message| match message {
+                Message::Assistant(assistant) => {
+                    assistant.assistant_response_message.tool_uses.as_ref()
+                }
+                Message::User(_) => None,
+            })
+            .into_iter()
+            .flatten()
+            .map(|tool_use| tool_use.tool_use_id.as_str())
+            .collect();
+        tool_results.retain(|result| {
+            let Some(position) = pending_ids
+                .iter()
+                .position(|tool_use_id| *tool_use_id == result.tool_use_id)
+            else {
+                tracing::warn!(
+                    tool_use_id = %result.tool_use_id,
+                    "跳过历史孤立或重复的 tool_result：紧邻的 assistant 消息中没有对应 tool_use"
+                );
+                return false;
+            };
+            pending_ids.swap_remove(position);
+            true
+        });
+    }
+}
+
 fn validate_tool_pairing(
     history: &[Message],
     tool_results: &[ToolResult],
@@ -1848,6 +1895,34 @@ fn map_tool_name(name: &str, tool_name_map: &mut HashMap<String, String>) -> Str
     let short = shorten_tool_name(name);
     tool_name_map.insert(short.clone(), name.to_string());
     short
+}
+
+const TOOL_USE_ID_MAX_LEN: usize = 64;
+
+fn tool_use_id_mapping_reason(id: &str) -> Option<&'static str> {
+    if id.is_empty() {
+        Some("empty")
+    } else if id.len() > TOOL_USE_ID_MAX_LEN {
+        Some("too_long")
+    } else if !id
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        Some("invalid_characters")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn map_tool_use_id_for_kiro(id: String) -> String {
+    if tool_use_id_mapping_reason(&id).is_none() {
+        return id;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(id.as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    format!("toolu_{}", &digest[..TOOL_USE_ID_MAX_LEN - "toolu_".len()])
 }
 
 /// 转换工具定义
@@ -2813,8 +2888,20 @@ fn convert_assistant_message(
                                         map_tool_input_to_kiro(&name, input, mode)?,
                                     )
                                 };
-                                tool_uses
-                                    .push(ToolUseEntry::new(id, mapped_name).with_input(input));
+                                let original_length = id.len();
+                                let mapping_reason = tool_use_id_mapping_reason(&id);
+                                let tool_use_id = map_tool_use_id_for_kiro(id);
+                                if let Some(reason) = mapping_reason {
+                                    tracing::info!(
+                                        original_length,
+                                        mapped_tool_use_id = %tool_use_id,
+                                        reason,
+                                        "历史 tool_use ID 已映射为 Kiro 兼容格式"
+                                    );
+                                }
+                                tool_uses.push(
+                                    ToolUseEntry::new(tool_use_id, mapped_name).with_input(input),
+                                );
                             }
                         }
                         _ => {}
@@ -4223,6 +4310,131 @@ mod tests {
             }
         }
         assert!(found, "应该在历史中找到 tool_use");
+    }
+
+    fn converted_tool_pair_ids(result: &ConversionResult) -> (String, String) {
+        let history_id = result
+            .conversation_state
+            .history
+            .iter()
+            .find_map(|message| match message {
+                Message::Assistant(assistant) => assistant
+                    .assistant_response_message
+                    .tool_uses
+                    .as_ref()
+                    .and_then(|uses| uses.first())
+                    .map(|tool_use| tool_use.tool_use_id.clone()),
+                Message::User(_) => None,
+            })
+            .expect("history should contain a tool_use");
+        let result_id = result
+            .conversation_state
+            .current_message
+            .user_input_message
+            .user_input_message_context
+            .tool_results
+            .first()
+            .expect("current message should contain a tool_result")
+            .tool_use_id
+            .clone();
+        (history_id, result_id)
+    }
+
+    fn tool_pair_request(tool_use_id: &str) -> MessagesRequest {
+        request_from_json(serde_json::json!({
+            "model": "claude-sonnet-4.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "run"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": tool_use_id, "name": "run_code", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": tool_use_id, "content": "done"}
+                ]}
+            ],
+            "tools": [
+                {"name": "run_code", "description": "Run code",
+                 "input_schema": {"type": "object", "properties": {}}}
+            ]
+        }))
+    }
+
+    #[test]
+    fn test_invalid_tool_use_id_is_mapped_consistently() {
+        let original = "call.with:invalid/字符 space";
+        let result = convert_request(&tool_pair_request(original)).unwrap();
+        let (tool_use_id, tool_result_id) = converted_tool_pair_ids(&result);
+
+        assert_eq!(tool_use_id, tool_result_id);
+        assert_ne!(tool_use_id, original);
+        assert!(!tool_use_id.is_empty() && tool_use_id.len() <= 64);
+        assert!(
+            tool_use_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')),
+            "mapped ID contains an unsupported byte: {tool_use_id}"
+        );
+    }
+
+    #[test]
+    fn test_oversized_tool_use_id_is_mapped_but_valid_id_is_unchanged() {
+        let oversized = "x".repeat(65);
+        let oversized_result = convert_request(&tool_pair_request(&oversized)).unwrap();
+        let (mapped_use, mapped_result) = converted_tool_pair_ids(&oversized_result);
+        assert_eq!(mapped_use, mapped_result);
+        assert_ne!(mapped_use, oversized);
+        assert!(mapped_use.len() <= 64);
+
+        let valid = "toolu-valid_123";
+        let valid_result = convert_request(&tool_pair_request(valid)).unwrap();
+        let (valid_use, valid_result) = converted_tool_pair_ids(&valid_result);
+        assert_eq!(valid_use, valid);
+        assert_eq!(valid_result, valid);
+    }
+
+    #[test]
+    fn test_distinct_invalid_tool_use_ids_have_distinct_mappings() {
+        let first = map_tool_use_id_for_kiro("call.one".to_string());
+        let second = map_tool_use_id_for_kiro("call:one".to_string());
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn test_tool_use_id_mapping_reason_classification() {
+        assert_eq!(tool_use_id_mapping_reason(""), Some("empty"));
+        assert_eq!(
+            tool_use_id_mapping_reason(&"x".repeat(65)),
+            Some("too_long")
+        );
+        assert_eq!(
+            tool_use_id_mapping_reason("call.with.dot"),
+            Some("invalid_characters")
+        );
+        assert_eq!(tool_use_id_mapping_reason("call-valid_123"), None);
+    }
+
+    #[test]
+    fn test_historical_orphaned_empty_tool_result_is_removed() {
+        let req = request_from_json(serde_json::json!({
+            "model": "claude-opus-5.5",
+            "max_tokens": 1024,
+            "messages": [
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": "no tool call"},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "", "content": "orphaned"}
+                ]},
+                {"role": "assistant", "content": "continue"},
+                {"role": "user", "content": "next"}
+            ]
+        }));
+
+        let result = convert_request(&req).unwrap();
+        assert!(result.conversation_state.history.iter().all(|message| {
+            !matches!(message, Message::User(user)
+                if !user.user_input_message.user_input_message_context.tool_results.is_empty())
+        }));
     }
 
     #[test]

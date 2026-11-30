@@ -7,6 +7,8 @@ project adheres to [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 - 保留 Claude Code ToolSearch 的结构化 `tool_reference` 结果，并同步映射引用名与工具 schema 名；缺失引用名或对应 schema 时返回明确的客户端请求错误，不再生成无意义占位文本。
+- 将 Kiro 不接受的历史工具调用 ID 确定性映射为最长 64 字符的合法 ID，并同步改写配对的 tool result；合法 ID 保持原样，避免 Claude 模型路径因点号、冒号、斜杠、空格、非 ASCII 或超长 ID 返回 `TOOL_SCHEMA_INVALID`。
+- 删除历史 user 消息中无法匹配紧邻 assistant 工具调用的孤立或重复 tool result，避免上游返回 `TOOL_USE_RESULT_MISMATCH`。
 
 ## [0.9.10] - 2026-11-30
 
