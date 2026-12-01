@@ -269,10 +269,14 @@ fn detect_format_from_bytes(data_base64: &str) -> Option<String> {
     }
 }
 
-/// Reads only the header for dimensions without decoding all pixels; < 1ms per image
-fn peek_dimensions(format: &str, data_base64: &str) -> Option<(u32, u32)> {
-    let bytes = BASE64.decode(data_base64).ok()?;
-    let cursor = Cursor::new(&bytes);
+/// Base64 prefix (bytes) whose decoded result is kept for reading dimensions; multiple of 4
+const PEEK_PREFIX_BYTES: usize = 64 * 1024;
+/// Base64 chunk size (bytes) used to validate the rest of the string; multiple of 4
+const VALIDATE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Reads image dimensions from (possibly truncated) raw image bytes without decoding pixels
+fn read_dimensions(format: &str, bytes: &[u8]) -> Option<(u32, u32)> {
+    let cursor = Cursor::new(bytes);
     let mut reader = ImageReader::new(cursor);
     if let Some(fmt) = guess_format(format) {
         reader.set_format(fmt);
@@ -280,6 +284,53 @@ fn peek_dimensions(format: &str, data_base64: &str) -> Option<(u32, u32)> {
         reader = reader.with_guessed_format().ok()?;
     }
     reader.into_dimensions().ok()
+}
+
+/// Decodes the whole base64 string, then reads dimensions (fallback path)
+fn peek_dimensions_full_decode(format: &str, data_base64: &str) -> Option<(u32, u32)> {
+    let bytes = BASE64.decode(data_base64).ok()?;
+    read_dimensions(format, &bytes)
+}
+
+/// Reads dimensions without allocating a buffer for the whole decoded image.
+///
+/// Only the decoded first `PEEK_PREFIX_BYTES` of base64 are kept; the rest is validated in
+/// `VALIDATE_CHUNK_BYTES` chunks through a reusable scratch buffer and discarded. Validity of
+/// the whole string matches `BASE64.decode(data_base64)` exactly: padding is only accepted in
+/// the last chunk, which the decoder checks for canonical padding and trailing bits. Header
+/// parsing reads the prefix; when the dimensions are not inside it (e.g. a JPEG with large
+/// EXIF / ICC segments before SOF) it falls back to decoding the whole image.
+fn peek_dimensions(format: &str, data_base64: &str) -> Option<(u32, u32)> {
+    // Split on bytes, never on &str indices: arbitrary UTF-8 input must not panic, and
+    // non-ASCII bytes are invalid base64 that the decoder rejects.
+    let bytes = data_base64.as_bytes();
+    if bytes.len() <= PEEK_PREFIX_BYTES {
+        // The whole input is the single (last) chunk.
+        return peek_dimensions_full_decode(format, data_base64);
+    }
+
+    // The prefix is never the last chunk, so padding there is invalid.
+    let prefix = &bytes[..PEEK_PREFIX_BYTES];
+    if prefix.contains(&b'=') {
+        return None;
+    }
+    let mut prefix_decoded = vec![0u8; PEEK_PREFIX_BYTES / 4 * 3];
+    let n = BASE64.decode_slice(prefix, &mut prefix_decoded).ok()?;
+    prefix_decoded.truncate(n);
+
+    let rest = &bytes[PEEK_PREFIX_BYTES..];
+    let mut scratch = vec![0u8; VALIDATE_CHUNK_BYTES.div_ceil(4) * 3];
+    let mut chunks = rest.chunks(VALIDATE_CHUNK_BYTES).peekable();
+    while let Some(chunk) = chunks.next() {
+        let is_last = chunks.peek().is_none();
+        if !is_last && chunk.contains(&b'=') {
+            return None;
+        }
+        BASE64.decode_slice(chunk, &mut scratch).ok()?;
+    }
+
+    read_dimensions(format, &prefix_decoded)
+        .or_else(|| peek_dimensions_full_decode(format, data_base64))
 }
 
 /// Anthropic 图片 token 公式的长边上限：超过则按比例缩到该长边再计 token，
@@ -781,6 +832,163 @@ mod tests {
         assert_eq!(cache_max_bytes_from(Some("0")), 0);
         assert_eq!(cache_max_bytes_from(Some("1048576")), 1_048_576);
         assert_eq!(DEFAULT_CACHE_MAX_BYTES, 67_108_864);
+    }
+
+    fn assert_peek_matches_full(s: &str) {
+        assert_eq!(
+            peek_dimensions("png", s),
+            peek_dimensions_full_decode("png", s),
+            "len={}",
+            s.len()
+        );
+    }
+
+    /// 1206x2622 PNG filled with pseudo-random noise: the gradient from `make_png` compresses to
+    /// ~70KB of base64, too small to span several validation chunks.
+    fn big_png() -> String {
+        use image::{Rgb, RgbImage};
+        let (w, h) = (1206, 2622);
+        let mut img = RgbImage::new(w, h);
+        let mut state: u32 = 0x1234_5678;
+        for y in 0..h {
+            for x in 0..w {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let [a, b, c, _] = state.to_le_bytes();
+                img.put_pixel(x, y, Rgb([a, b, c]));
+            }
+        }
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        let s = BASE64.encode(&buf);
+        assert!(
+            s.len() > PEEK_PREFIX_BYTES + 2 * VALIDATE_CHUNK_BYTES,
+            "len={}",
+            s.len()
+        );
+        s
+    }
+
+    fn jpeg_with_big_app_segment(w: u32, h: u32) -> String {
+        let raw = BASE64.decode(make_jpeg(w, h)).unwrap();
+        assert_eq!(&raw[..2], &[0xFF, 0xD8]);
+        let mut out = Vec::with_capacity(raw.len() + 60_004);
+        out.extend_from_slice(&raw[..2]);
+        out.extend_from_slice(&[0xFF, 0xEF]);
+        out.extend_from_slice(&60002u16.to_be_bytes());
+        out.extend(std::iter::repeat_n(0u8, 60_000));
+        out.extend_from_slice(&raw[2..]);
+        BASE64.encode(&out)
+    }
+
+    fn make_webp(w: u32, h: u32) -> String {
+        use image::{Rgb, RgbImage};
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                img.put_pixel(x, y, Rgb([(x % 256) as u8, (y % 256) as u8, 128]));
+            }
+        }
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::WebP)
+            .unwrap();
+        BASE64.encode(&buf)
+    }
+
+    #[test]
+    fn peek_prefix_matches_full_decode_for_formats() {
+        let cases = [
+            ("png", big_png(), (1206, 2622)),
+            ("jpeg", make_jpeg(1500, 900), (1500, 900)),
+            ("png", make_png(64, 48), (64, 48)),
+            ("jpeg", make_jpeg(64, 48), (64, 48)),
+            ("webp", make_webp(1000, 700), (1000, 700)),
+            ("webp", make_webp(32, 16), (32, 16)),
+        ];
+        for (fmt, s, dims) in cases {
+            assert_eq!(
+                peek_dimensions(fmt, &s),
+                Some(dims),
+                "{fmt} len={}",
+                s.len()
+            );
+            assert_eq!(
+                peek_dimensions(fmt, &s),
+                peek_dimensions_full_decode(fmt, &s)
+            );
+        }
+    }
+
+    #[test]
+    fn peek_falls_back_when_jpeg_sof_beyond_prefix() {
+        let s = jpeg_with_big_app_segment(300, 200);
+        assert!(s.len() > PEEK_PREFIX_BYTES);
+        let prefix = BASE64.decode(&s.as_bytes()[..PEEK_PREFIX_BYTES]).unwrap();
+        assert_eq!(read_dimensions("jpeg", &prefix), None); // proves the fallback path ran
+        assert_eq!(peek_dimensions("jpeg", &s), Some((300, 200)));
+    }
+
+    #[test]
+    fn peek_rejects_valid_prefix_with_invalid_tail() {
+        let mut s = big_png();
+        s.push_str("!!!!");
+        assert!(BASE64.decode(&s).is_err());
+        assert_eq!(peek_dimensions("png", &s), None);
+        assert_eq!(estimate_image_tokens("image/png", &s), IMAGE_TOKEN_FALLBACK);
+    }
+
+    #[test]
+    fn peek_rejects_padding_at_non_last_chunk_end() {
+        for end in [PEEK_PREFIX_BYTES, PEEK_PREFIX_BYTES + VALIDATE_CHUNK_BYTES] {
+            let mut s = big_png();
+            s.replace_range(end - 2..end, "==");
+            assert!(BASE64.decode(&s).is_err(), "end={end}");
+            assert_eq!(peek_dimensions("png", &s), None, "end={end}");
+        }
+    }
+
+    #[test]
+    fn peek_matches_full_on_bad_final_padding() {
+        let mut raw = BASE64.decode(big_png()).unwrap();
+        while raw.len() % 3 == 0 {
+            raw.push(0);
+        }
+        let good = BASE64.encode(&raw);
+        assert!(good.ends_with('='));
+        assert!(peek_dimensions("png", &good).is_some());
+        assert_peek_matches_full(&good);
+
+        let mut a = good.clone();
+        a.pop();
+        let first_pad = good.find('=').unwrap();
+        let mut b = good.clone();
+        b.replace_range(first_pad - 1..first_pad, "B");
+        for v in [a, b] {
+            assert!(BASE64.decode(&v).is_err());
+            assert_eq!(peek_dimensions("png", &v), None);
+            assert_peek_matches_full(&v);
+        }
+    }
+
+    #[test]
+    fn peek_does_not_panic_on_multibyte_at_prefix_boundary() {
+        let s = format!("{}é{}", "A".repeat(PEEK_PREFIX_BYTES - 1), "A".repeat(1000));
+        assert_eq!(peek_dimensions("png", &s), None);
+    }
+
+    #[test]
+    fn peek_matches_full_around_prefix_boundary() {
+        let s = big_png();
+        for len in [
+            65535,
+            65536,
+            65537,
+            65540,
+            PEEK_PREFIX_BYTES + VALIDATE_CHUNK_BYTES + 1,
+        ] {
+            assert_peek_matches_full(&s[..len]);
+        }
+        assert_peek_matches_full(&s);
     }
 
     #[test]
