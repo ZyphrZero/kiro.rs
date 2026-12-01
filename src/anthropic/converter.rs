@@ -21,7 +21,7 @@ use crate::model::config::ToolCompatibilityMode;
 
 use super::types::{ContentBlock, ImageSource, MessagesRequest};
 
-use crate::image_resize::{ResizeConfig, maybe_shrink_image};
+use crate::image_resize::{ResizeConfig, maybe_shrink_image_cached};
 
 /// 规范化 JSON Schema，修复 MCP 工具定义中常见的类型问题
 /// 规范化 JSON Schema，修复工具定义中常见的类型问题
@@ -1457,7 +1457,8 @@ fn extract_kiro_image(
     };
     let mut hasher = Sha256::new();
     hasher.update(source.data.as_bytes());
-    let digest = format!("{:x}", hasher.finalize());
+    let digest_bytes: [u8; 32] = hasher.finalize().into();
+    let digest = hex::encode(digest_bytes);
     if let Some(first_seen) = dedup.get(&digest) {
         return ImageOutcome::Omitted(format!(
             "[image omitted: same image as in {first_seen} in this conversation]"
@@ -1465,7 +1466,7 @@ fn extract_kiro_image(
     }
     dedup.insert(digest, origin.to_string());
     let cfg = ResizeConfig::from_env();
-    let processed = maybe_shrink_image(cfg, &format, &source.data);
+    let processed = maybe_shrink_image_cached(cfg, &format, &source.data, digest_bytes);
     images.push(KiroImage::from_base64(processed.format, processed.data_base64));
     ImageOutcome::Attached(images.len())
 }

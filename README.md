@@ -790,6 +790,7 @@ MCP 搜索请求通过 `x-amzn-kiro-profile-arn` 头携带 profileArn，取值�
 | `KIRO_RS_IMAGE_MAX_LONG_SIDE` | `1568` | 长边像素上限 |
 | `KIRO_RS_IMAGE_MAX_BYTES` | `400000` | base64 字段大小阈值 |
 | `KIRO_RS_IMAGE_JPEG_QUALITY` | `85` | JPEG 输出质量 |
+| `KIRO_RS_IMAGE_CACHE_MAX_BYTES` | `67108864` | 缩放结果跨请求缓存的记账上限（字节，约 64MB），`0` 关闭缓存；进程启动后首次处理图片时读取 |
 
 <a id="usage-cache-logs"></a>
 ## 用量、缓存与日志

@@ -20,12 +20,15 @@
 //! - Everything is driven by `KIRO_RS_IMAGE_*` env vars, sharing the same contract as the observability env-var family
 
 use std::io::Cursor;
+use std::sync::OnceLock;
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use image::{ImageFormat, ImageReader, imageops::FilterType};
 use tracing::{debug, warn};
 
 mod cache;
+
+use cache::{CacheKey, CachedOutcome, ImageCache, ImageKind};
 
 /// Default long-side threshold (Anthropic's recommended value)
 const DEFAULT_MAX_LONG_SIDE: u32 = 1568;
@@ -142,6 +145,88 @@ pub fn maybe_shrink_image(cfg: ResizeConfig, format: &str, data_base64: &str) ->
             passthrough(format_lc, data_base64)
         }
     }
+}
+
+/// Default accounting budget of the cross-request shrink cache (64 MiB)
+const DEFAULT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Parses `KIRO_RS_IMAGE_CACHE_MAX_BYTES`; missing or invalid values fall back to the default
+fn cache_max_bytes_from(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_CACHE_MAX_BYTES)
+}
+
+/// Process-wide shrink cache; the budget is read once on first use
+fn global_cache() -> &'static ImageCache {
+    static CACHE: OnceLock<ImageCache> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        ImageCache::new(cache_max_bytes_from(
+            std::env::var("KIRO_RS_IMAGE_CACHE_MAX_BYTES")
+                .ok()
+                .as_deref(),
+        ))
+    })
+}
+
+/// Same as [`maybe_shrink_image`], but results are cached across requests.
+///
+/// `content_digest` is the sha256 of `data_base64` (already computed by the caller). A hit
+/// returns a `ProcessedImage` identical field-by-field to what `maybe_shrink_image` would return.
+pub fn maybe_shrink_image_cached(
+    cfg: ResizeConfig,
+    format: &str,
+    data_base64: &str,
+    content_digest: [u8; 32],
+) -> ProcessedImage {
+    shrink_with_cache(
+        global_cache(),
+        cfg,
+        format,
+        data_base64,
+        content_digest,
+        maybe_shrink_image,
+    )
+}
+
+/// Cache lookup around an injectable shrink function. The cache lock is not held while shrinking.
+fn shrink_with_cache(
+    cache: &ImageCache,
+    cfg: ResizeConfig,
+    format: &str,
+    data_base64: &str,
+    content_digest: [u8; 32],
+    shrink: impl FnOnce(ResizeConfig, &str, &str) -> ProcessedImage,
+) -> ProcessedImage {
+    let Some(kind) = ImageKind::parse(format) else {
+        return shrink(cfg, format, data_base64);
+    };
+    if cache.max_bytes() == 0 {
+        return shrink(cfg, format, data_base64);
+    }
+    let key = CacheKey {
+        digest: content_digest,
+        format: kind,
+        cfg,
+    };
+    if let Some(hit) = cache.get(&key) {
+        debug!(
+            target: "kiro_rs::image_resize",
+            original_bytes = data_base64.len(),
+            "image cache hit"
+        );
+        return hit.to_processed(data_base64);
+    }
+    let processed = shrink(cfg, format, data_base64);
+    if let Some(outcome) = CachedOutcome::from_processed(&processed) {
+        cache.insert(key, outcome);
+    }
+    debug!(
+        target: "kiro_rs::image_resize",
+        original_bytes = data_base64.len(),
+        was_resized = processed.was_resized,
+        "image cache miss"
+    );
+    processed
 }
 
 fn passthrough(format: String, data_base64: &str) -> ProcessedImage {
@@ -503,6 +588,199 @@ mod tests {
         img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Jpeg)
             .unwrap();
         BASE64.encode(&buf)
+    }
+
+    use super::cache::ImageCache;
+    use sha2::{Digest, Sha256};
+    use std::cell::Cell;
+
+    fn digest_of(s: &str) -> [u8; 32] {
+        Sha256::digest(s.as_bytes()).into()
+    }
+
+    fn counting(n: &Cell<usize>) -> impl FnOnce(ResizeConfig, &str, &str) -> ProcessedImage + '_ {
+        move |cfg, format, data| {
+            n.set(n.get() + 1);
+            maybe_shrink_image(cfg, format, data)
+        }
+    }
+
+    fn assert_same(a: &ProcessedImage, b: &ProcessedImage) {
+        assert_eq!(a.format, b.format);
+        assert_eq!(a.data_base64, b.data_base64);
+        assert_eq!(a.was_resized, b.was_resized);
+        assert_eq!(a.original_bytes, b.original_bytes);
+        assert_eq!(a.final_bytes, b.final_bytes);
+    }
+
+    const RESIZE_CFG: ResizeConfig = ResizeConfig {
+        enabled: true,
+        max_long_side: 1568,
+        max_bytes: 1_000,
+        jpeg_quality: 85,
+    };
+
+    #[test]
+    fn cached_second_call_hits_and_matches() {
+        let cache = ImageCache::new(1 << 24);
+        let img = make_png(200, 200);
+        let n = Cell::new(0);
+        let a = shrink_with_cache(
+            &cache,
+            RESIZE_CFG,
+            "png",
+            &img,
+            digest_of(&img),
+            counting(&n),
+        );
+        let b = shrink_with_cache(
+            &cache,
+            RESIZE_CFG,
+            "png",
+            &img,
+            digest_of(&img),
+            counting(&n),
+        );
+        assert_eq!(n.get(), 1);
+        assert!(a.was_resized);
+        assert_same(&a, &b);
+        assert_same(&a, &maybe_shrink_image(RESIZE_CFG, "png", &img));
+    }
+
+    #[test]
+    fn different_config_does_not_share_entry() {
+        let cache = ImageCache::new(1 << 24);
+        let img = make_png(200, 200);
+        let d = digest_of(&img);
+        let n = Cell::new(0);
+        let variants = [
+            RESIZE_CFG,
+            ResizeConfig {
+                enabled: false,
+                ..RESIZE_CFG
+            },
+            ResizeConfig {
+                max_long_side: 100,
+                ..RESIZE_CFG
+            },
+            ResizeConfig {
+                max_bytes: 2_000,
+                ..RESIZE_CFG
+            },
+            ResizeConfig {
+                jpeg_quality: 60,
+                ..RESIZE_CFG
+            },
+        ];
+        for cfg in variants {
+            let out = shrink_with_cache(&cache, cfg, "png", &img, d, counting(&n));
+            assert_same(&out, &maybe_shrink_image(cfg, "png", &img));
+        }
+        assert_eq!(n.get(), 5);
+        let again = shrink_with_cache(&cache, RESIZE_CFG, "png", &img, d, counting(&n));
+        assert_eq!(n.get(), 5);
+        assert_same(&again, &maybe_shrink_image(RESIZE_CFG, "png", &img));
+    }
+
+    #[test]
+    fn passthrough_hit_keeps_corrected_format() {
+        let cache = ImageCache::new(1 << 24);
+        let cfg = ResizeConfig {
+            max_bytes: 400_000,
+            ..RESIZE_CFG
+        };
+        let jpeg = make_jpeg(64, 64);
+        let d = digest_of(&jpeg);
+        let n = Cell::new(0);
+        let a = shrink_with_cache(&cache, cfg, "png", &jpeg, d, counting(&n));
+        let b = shrink_with_cache(&cache, cfg, "png", &jpeg, d, counting(&n));
+        assert_eq!(n.get(), 1);
+        assert_same(&a, &b);
+        assert_eq!(b.format, "jpeg");
+        assert_eq!(b.data_base64, jpeg);
+        assert!(!b.was_resized);
+    }
+
+    #[test]
+    fn failed_resize_cached_as_passthrough() {
+        let cache = ImageCache::new(1 << 24);
+        let cfg = ResizeConfig {
+            max_bytes: 100,
+            ..RESIZE_CFG
+        };
+        let bogus = "X".repeat(1000);
+        let d = digest_of(&bogus);
+        let n = Cell::new(0);
+        let a = shrink_with_cache(&cache, cfg, "png", &bogus, d, counting(&n));
+        let b = shrink_with_cache(&cache, cfg, "png", &bogus, d, counting(&n));
+        assert_eq!(n.get(), 1);
+        assert_same(&a, &b);
+        assert!(!b.was_resized);
+        assert_eq!(b.format, "png");
+        assert_eq!(b.data_base64, bogus);
+    }
+
+    #[test]
+    fn zero_capacity_cache_always_shrinks() {
+        let cache = ImageCache::new(0);
+        let img = make_png(200, 200);
+        let d = digest_of(&img);
+        let n = Cell::new(0);
+        let a = shrink_with_cache(&cache, RESIZE_CFG, "png", &img, d, counting(&n));
+        let b = shrink_with_cache(&cache, RESIZE_CFG, "png", &img, d, counting(&n));
+        assert_eq!(n.get(), 2);
+        assert_same(&a, &b);
+    }
+
+    #[test]
+    fn unknown_format_bypasses_cache() {
+        let cache = ImageCache::new(1 << 24);
+        let img = make_png(200, 200);
+        let d = digest_of(&img);
+        let n = Cell::new(0);
+        let a = shrink_with_cache(&cache, RESIZE_CFG, "bmp", &img, d, counting(&n));
+        let b = shrink_with_cache(&cache, RESIZE_CFG, "bmp", &img, d, counting(&n));
+        assert_eq!(n.get(), 2);
+        assert_same(&a, &b);
+        assert_eq!(cache.stats(), (0, 0, 0));
+    }
+
+    #[test]
+    fn same_bytes_different_declared_format_not_shared() {
+        let cache = ImageCache::new(1 << 24);
+        let img = make_png(200, 200);
+        let d = digest_of(&img);
+        let n = Cell::new(0);
+        for fmt in ["png", "jpeg"] {
+            let out = shrink_with_cache(&cache, RESIZE_CFG, fmt, &img, d, counting(&n));
+            assert_same(&out, &maybe_shrink_image(RESIZE_CFG, fmt, &img));
+        }
+        assert_eq!(n.get(), 2);
+    }
+
+    #[test]
+    fn uppercase_format_shares_entry_with_lowercase() {
+        let cache = ImageCache::new(1 << 24);
+        let img = make_png(200, 200);
+        let d = digest_of(&img);
+        let n = Cell::new(0);
+        let expected = maybe_shrink_image(RESIZE_CFG, "PNG", &img);
+        let a = shrink_with_cache(&cache, RESIZE_CFG, "PNG", &img, d, counting(&n));
+        let b = shrink_with_cache(&cache, RESIZE_CFG, "png", &img, d, counting(&n));
+        assert_eq!(n.get(), 1);
+        assert_same(&a, &expected);
+        assert_same(&b, &expected);
+    }
+
+    #[test]
+    fn cache_max_bytes_env_parsing() {
+        assert_eq!(cache_max_bytes_from(None), DEFAULT_CACHE_MAX_BYTES);
+        assert_eq!(cache_max_bytes_from(Some("abc")), DEFAULT_CACHE_MAX_BYTES);
+        assert_eq!(cache_max_bytes_from(Some("-1")), DEFAULT_CACHE_MAX_BYTES);
+        assert_eq!(cache_max_bytes_from(Some("")), DEFAULT_CACHE_MAX_BYTES);
+        assert_eq!(cache_max_bytes_from(Some("0")), 0);
+        assert_eq!(cache_max_bytes_from(Some("1048576")), 1_048_576);
+        assert_eq!(DEFAULT_CACHE_MAX_BYTES, 67_108_864);
     }
 
     #[test]
