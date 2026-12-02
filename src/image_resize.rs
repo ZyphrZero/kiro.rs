@@ -20,10 +20,15 @@
 //! - Everything is driven by `KIRO_RS_IMAGE_*` env vars, sharing the same contract as the observability env-var family
 
 use std::io::Cursor;
+use std::sync::OnceLock;
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use image::{ImageFormat, ImageReader, imageops::FilterType};
 use tracing::{debug, warn};
+
+mod cache;
+
+use cache::{CacheKey, CachedOutcome, ImageCache, ImageKind};
 
 /// Default long-side threshold (Anthropic's recommended value)
 const DEFAULT_MAX_LONG_SIDE: u32 = 1568;
@@ -33,7 +38,7 @@ const DEFAULT_MAX_BYTES: usize = 400_000;
 const DEFAULT_JPEG_QUALITY: u8 = 85;
 
 /// Inbound image processor configuration
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResizeConfig {
     pub enabled: bool,
     pub max_long_side: u32,
@@ -97,11 +102,7 @@ pub struct ProcessedImage {
 /// `data_base64` is the base64-encoded raw bytes.
 ///
 /// Never panics and never drops an image. On failure it returns an owned copy of the input and logs a warning.
-pub fn maybe_shrink_image(
-    cfg: ResizeConfig,
-    format: &str,
-    data_base64: &str,
-) -> ProcessedImage {
+pub fn maybe_shrink_image(cfg: ResizeConfig, format: &str, data_base64: &str) -> ProcessedImage {
     let format_lc = format.to_ascii_lowercase();
     let original_bytes = data_base64.len();
 
@@ -146,6 +147,88 @@ pub fn maybe_shrink_image(
     }
 }
 
+/// Default accounting budget of the cross-request shrink cache (64 MiB)
+const DEFAULT_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Parses `KIRO_RS_IMAGE_CACHE_MAX_BYTES`; missing or invalid values fall back to the default
+fn cache_max_bytes_from(raw: Option<&str>) -> usize {
+    raw.and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_CACHE_MAX_BYTES)
+}
+
+/// Process-wide shrink cache; the budget is read once on first use
+fn global_cache() -> &'static ImageCache {
+    static CACHE: OnceLock<ImageCache> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        ImageCache::new(cache_max_bytes_from(
+            std::env::var("KIRO_RS_IMAGE_CACHE_MAX_BYTES")
+                .ok()
+                .as_deref(),
+        ))
+    })
+}
+
+/// Same as [`maybe_shrink_image`], but results are cached across requests.
+///
+/// `content_digest` is the sha256 of `data_base64` (already computed by the caller). A hit
+/// returns a `ProcessedImage` identical field-by-field to what `maybe_shrink_image` would return.
+pub fn maybe_shrink_image_cached(
+    cfg: ResizeConfig,
+    format: &str,
+    data_base64: &str,
+    content_digest: [u8; 32],
+) -> ProcessedImage {
+    shrink_with_cache(
+        global_cache(),
+        cfg,
+        format,
+        data_base64,
+        content_digest,
+        maybe_shrink_image,
+    )
+}
+
+/// Cache lookup around an injectable shrink function. The cache lock is not held while shrinking.
+fn shrink_with_cache(
+    cache: &ImageCache,
+    cfg: ResizeConfig,
+    format: &str,
+    data_base64: &str,
+    content_digest: [u8; 32],
+    shrink: impl FnOnce(ResizeConfig, &str, &str) -> ProcessedImage,
+) -> ProcessedImage {
+    let Some(kind) = ImageKind::parse(format) else {
+        return shrink(cfg, format, data_base64);
+    };
+    if cache.max_bytes() == 0 {
+        return shrink(cfg, format, data_base64);
+    }
+    let key = CacheKey {
+        digest: content_digest,
+        format: kind,
+        cfg,
+    };
+    if let Some(hit) = cache.get(&key) {
+        debug!(
+            target: "kiro_rs::image_resize",
+            original_bytes = data_base64.len(),
+            "image cache hit"
+        );
+        return hit.to_processed(data_base64);
+    }
+    let processed = shrink(cfg, format, data_base64);
+    if let Some(outcome) = CachedOutcome::from_processed(&processed) {
+        cache.insert(key, outcome);
+    }
+    debug!(
+        target: "kiro_rs::image_resize",
+        original_bytes = data_base64.len(),
+        was_resized = processed.was_resized,
+        "image cache miss"
+    );
+    processed
+}
+
 fn passthrough(format: String, data_base64: &str) -> ProcessedImage {
     let n = data_base64.len();
     // Correct the format from the real magic bytes: the host may label it png while the bytes are actually jpeg,
@@ -186,10 +269,14 @@ fn detect_format_from_bytes(data_base64: &str) -> Option<String> {
     }
 }
 
-/// Reads only the header for dimensions without decoding all pixels; < 1ms per image
-fn peek_dimensions(format: &str, data_base64: &str) -> Option<(u32, u32)> {
-    let bytes = BASE64.decode(data_base64).ok()?;
-    let cursor = Cursor::new(&bytes);
+/// Base64 prefix (bytes) whose decoded result is kept for reading dimensions; multiple of 4
+const PEEK_PREFIX_BYTES: usize = 64 * 1024;
+/// Base64 chunk size (bytes) used to validate the rest of the string; multiple of 4
+const VALIDATE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Reads image dimensions from (possibly truncated) raw image bytes without decoding pixels
+fn read_dimensions(format: &str, bytes: &[u8]) -> Option<(u32, u32)> {
+    let cursor = Cursor::new(bytes);
     let mut reader = ImageReader::new(cursor);
     if let Some(fmt) = guess_format(format) {
         reader.set_format(fmt);
@@ -197,6 +284,53 @@ fn peek_dimensions(format: &str, data_base64: &str) -> Option<(u32, u32)> {
         reader = reader.with_guessed_format().ok()?;
     }
     reader.into_dimensions().ok()
+}
+
+/// Decodes the whole base64 string, then reads dimensions (fallback path)
+fn peek_dimensions_full_decode(format: &str, data_base64: &str) -> Option<(u32, u32)> {
+    let bytes = BASE64.decode(data_base64).ok()?;
+    read_dimensions(format, &bytes)
+}
+
+/// Reads dimensions without allocating a buffer for the whole decoded image.
+///
+/// Only the decoded first `PEEK_PREFIX_BYTES` of base64 are kept; the rest is validated in
+/// `VALIDATE_CHUNK_BYTES` chunks through a reusable scratch buffer and discarded. Validity of
+/// the whole string matches `BASE64.decode(data_base64)` exactly: padding is only accepted in
+/// the last chunk, which the decoder checks for canonical padding and trailing bits. Header
+/// parsing reads the prefix; when the dimensions are not inside it (e.g. a JPEG with large
+/// EXIF / ICC segments before SOF) it falls back to decoding the whole image.
+fn peek_dimensions(format: &str, data_base64: &str) -> Option<(u32, u32)> {
+    // Split on bytes, never on &str indices: arbitrary UTF-8 input must not panic, and
+    // non-ASCII bytes are invalid base64 that the decoder rejects.
+    let bytes = data_base64.as_bytes();
+    if bytes.len() <= PEEK_PREFIX_BYTES {
+        // The whole input is the single (last) chunk.
+        return peek_dimensions_full_decode(format, data_base64);
+    }
+
+    // The prefix is never the last chunk, so padding there is invalid.
+    let prefix = &bytes[..PEEK_PREFIX_BYTES];
+    if prefix.contains(&b'=') {
+        return None;
+    }
+    let mut prefix_decoded = vec![0u8; PEEK_PREFIX_BYTES / 4 * 3];
+    let n = BASE64.decode_slice(prefix, &mut prefix_decoded).ok()?;
+    prefix_decoded.truncate(n);
+
+    let rest = &bytes[PEEK_PREFIX_BYTES..];
+    let mut scratch = vec![0u8; VALIDATE_CHUNK_BYTES.div_ceil(4) * 3];
+    let mut chunks = rest.chunks(VALIDATE_CHUNK_BYTES).peekable();
+    while let Some(chunk) = chunks.next() {
+        let is_last = chunks.peek().is_none();
+        if !is_last && chunk.contains(&b'=') {
+            return None;
+        }
+        BASE64.decode_slice(chunk, &mut scratch).ok()?;
+    }
+
+    read_dimensions(format, &prefix_decoded)
+        .or_else(|| peek_dimensions_full_decode(format, data_base64))
 }
 
 /// Anthropic 图片 token 公式的长边上限：超过则按比例缩到该长边再计 token，
@@ -215,7 +349,11 @@ const IMAGE_TOKEN_FALLBACK: u32 = 1_600;
 ///
 /// `media_type` 形如 "image/png"；`data_base64` 是原始 base64 数据。
 pub fn estimate_image_tokens(media_type: &str, data_base64: &str) -> u32 {
-    let format = media_type.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+    let format = media_type
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let Some((w, h)) = peek_dimensions(&format, data_base64) else {
         return IMAGE_TOKEN_FALLBACK;
     };
@@ -390,7 +528,8 @@ mod tests {
     }
 
     #[test]
-    fn small_image_passes_through() {        let cfg = ResizeConfig {
+    fn small_image_passes_through() {
+        let cfg = ResizeConfig {
             enabled: true,
             max_long_side: 1568,
             max_bytes: 400_000,
@@ -500,6 +639,356 @@ mod tests {
         img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Jpeg)
             .unwrap();
         BASE64.encode(&buf)
+    }
+
+    use super::cache::ImageCache;
+    use sha2::{Digest, Sha256};
+    use std::cell::Cell;
+
+    fn digest_of(s: &str) -> [u8; 32] {
+        Sha256::digest(s.as_bytes()).into()
+    }
+
+    fn counting(n: &Cell<usize>) -> impl FnOnce(ResizeConfig, &str, &str) -> ProcessedImage + '_ {
+        move |cfg, format, data| {
+            n.set(n.get() + 1);
+            maybe_shrink_image(cfg, format, data)
+        }
+    }
+
+    fn assert_same(a: &ProcessedImage, b: &ProcessedImage) {
+        assert_eq!(a.format, b.format);
+        assert_eq!(a.data_base64, b.data_base64);
+        assert_eq!(a.was_resized, b.was_resized);
+        assert_eq!(a.original_bytes, b.original_bytes);
+        assert_eq!(a.final_bytes, b.final_bytes);
+    }
+
+    const RESIZE_CFG: ResizeConfig = ResizeConfig {
+        enabled: true,
+        max_long_side: 1568,
+        max_bytes: 1_000,
+        jpeg_quality: 85,
+    };
+
+    #[test]
+    fn cached_second_call_hits_and_matches() {
+        let cache = ImageCache::new(1 << 24);
+        let img = make_png(200, 200);
+        let n = Cell::new(0);
+        let a = shrink_with_cache(
+            &cache,
+            RESIZE_CFG,
+            "png",
+            &img,
+            digest_of(&img),
+            counting(&n),
+        );
+        let b = shrink_with_cache(
+            &cache,
+            RESIZE_CFG,
+            "png",
+            &img,
+            digest_of(&img),
+            counting(&n),
+        );
+        assert_eq!(n.get(), 1);
+        assert!(a.was_resized);
+        assert_same(&a, &b);
+        assert_same(&a, &maybe_shrink_image(RESIZE_CFG, "png", &img));
+    }
+
+    #[test]
+    fn different_config_does_not_share_entry() {
+        let cache = ImageCache::new(1 << 24);
+        let img = make_png(200, 200);
+        let d = digest_of(&img);
+        let n = Cell::new(0);
+        let variants = [
+            RESIZE_CFG,
+            ResizeConfig {
+                enabled: false,
+                ..RESIZE_CFG
+            },
+            ResizeConfig {
+                max_long_side: 100,
+                ..RESIZE_CFG
+            },
+            ResizeConfig {
+                max_bytes: 2_000,
+                ..RESIZE_CFG
+            },
+            ResizeConfig {
+                jpeg_quality: 60,
+                ..RESIZE_CFG
+            },
+        ];
+        for cfg in variants {
+            let out = shrink_with_cache(&cache, cfg, "png", &img, d, counting(&n));
+            assert_same(&out, &maybe_shrink_image(cfg, "png", &img));
+        }
+        assert_eq!(n.get(), 5);
+        let again = shrink_with_cache(&cache, RESIZE_CFG, "png", &img, d, counting(&n));
+        assert_eq!(n.get(), 5);
+        assert_same(&again, &maybe_shrink_image(RESIZE_CFG, "png", &img));
+    }
+
+    #[test]
+    fn passthrough_hit_keeps_corrected_format() {
+        let cache = ImageCache::new(1 << 24);
+        let cfg = ResizeConfig {
+            max_bytes: 400_000,
+            ..RESIZE_CFG
+        };
+        let jpeg = make_jpeg(64, 64);
+        let d = digest_of(&jpeg);
+        let n = Cell::new(0);
+        let a = shrink_with_cache(&cache, cfg, "png", &jpeg, d, counting(&n));
+        let b = shrink_with_cache(&cache, cfg, "png", &jpeg, d, counting(&n));
+        assert_eq!(n.get(), 1);
+        assert_same(&a, &b);
+        assert_eq!(b.format, "jpeg");
+        assert_eq!(b.data_base64, jpeg);
+        assert!(!b.was_resized);
+    }
+
+    #[test]
+    fn failed_resize_cached_as_passthrough() {
+        let cache = ImageCache::new(1 << 24);
+        let cfg = ResizeConfig {
+            max_bytes: 100,
+            ..RESIZE_CFG
+        };
+        let bogus = "X".repeat(1000);
+        let d = digest_of(&bogus);
+        let n = Cell::new(0);
+        let a = shrink_with_cache(&cache, cfg, "png", &bogus, d, counting(&n));
+        let b = shrink_with_cache(&cache, cfg, "png", &bogus, d, counting(&n));
+        assert_eq!(n.get(), 1);
+        assert_same(&a, &b);
+        assert!(!b.was_resized);
+        assert_eq!(b.format, "png");
+        assert_eq!(b.data_base64, bogus);
+    }
+
+    #[test]
+    fn zero_capacity_cache_always_shrinks() {
+        let cache = ImageCache::new(0);
+        let img = make_png(200, 200);
+        let d = digest_of(&img);
+        let n = Cell::new(0);
+        let a = shrink_with_cache(&cache, RESIZE_CFG, "png", &img, d, counting(&n));
+        let b = shrink_with_cache(&cache, RESIZE_CFG, "png", &img, d, counting(&n));
+        assert_eq!(n.get(), 2);
+        assert_same(&a, &b);
+    }
+
+    #[test]
+    fn unknown_format_bypasses_cache() {
+        let cache = ImageCache::new(1 << 24);
+        let img = make_png(200, 200);
+        let d = digest_of(&img);
+        let n = Cell::new(0);
+        let a = shrink_with_cache(&cache, RESIZE_CFG, "bmp", &img, d, counting(&n));
+        let b = shrink_with_cache(&cache, RESIZE_CFG, "bmp", &img, d, counting(&n));
+        assert_eq!(n.get(), 2);
+        assert_same(&a, &b);
+        assert_eq!(cache.stats(), (0, 0, 0));
+    }
+
+    #[test]
+    fn same_bytes_different_declared_format_not_shared() {
+        let cache = ImageCache::new(1 << 24);
+        let img = make_png(200, 200);
+        let d = digest_of(&img);
+        let n = Cell::new(0);
+        for fmt in ["png", "jpeg"] {
+            let out = shrink_with_cache(&cache, RESIZE_CFG, fmt, &img, d, counting(&n));
+            assert_same(&out, &maybe_shrink_image(RESIZE_CFG, fmt, &img));
+        }
+        assert_eq!(n.get(), 2);
+    }
+
+    #[test]
+    fn uppercase_format_shares_entry_with_lowercase() {
+        let cache = ImageCache::new(1 << 24);
+        let img = make_png(200, 200);
+        let d = digest_of(&img);
+        let n = Cell::new(0);
+        let expected = maybe_shrink_image(RESIZE_CFG, "PNG", &img);
+        let a = shrink_with_cache(&cache, RESIZE_CFG, "PNG", &img, d, counting(&n));
+        let b = shrink_with_cache(&cache, RESIZE_CFG, "png", &img, d, counting(&n));
+        assert_eq!(n.get(), 1);
+        assert_same(&a, &expected);
+        assert_same(&b, &expected);
+    }
+
+    #[test]
+    fn cache_max_bytes_env_parsing() {
+        assert_eq!(cache_max_bytes_from(None), DEFAULT_CACHE_MAX_BYTES);
+        assert_eq!(cache_max_bytes_from(Some("abc")), DEFAULT_CACHE_MAX_BYTES);
+        assert_eq!(cache_max_bytes_from(Some("-1")), DEFAULT_CACHE_MAX_BYTES);
+        assert_eq!(cache_max_bytes_from(Some("")), DEFAULT_CACHE_MAX_BYTES);
+        assert_eq!(cache_max_bytes_from(Some("0")), 0);
+        assert_eq!(cache_max_bytes_from(Some("1048576")), 1_048_576);
+        assert_eq!(DEFAULT_CACHE_MAX_BYTES, 67_108_864);
+    }
+
+    fn assert_peek_matches_full(s: &str) {
+        assert_eq!(
+            peek_dimensions("png", s),
+            peek_dimensions_full_decode("png", s),
+            "len={}",
+            s.len()
+        );
+    }
+
+    /// 1206x2622 PNG filled with pseudo-random noise: the gradient from `make_png` compresses to
+    /// ~70KB of base64, too small to span several validation chunks.
+    fn big_png() -> String {
+        use image::{Rgb, RgbImage};
+        let (w, h) = (1206, 2622);
+        let mut img = RgbImage::new(w, h);
+        let mut state: u32 = 0x1234_5678;
+        for y in 0..h {
+            for x in 0..w {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let [a, b, c, _] = state.to_le_bytes();
+                img.put_pixel(x, y, Rgb([a, b, c]));
+            }
+        }
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        let s = BASE64.encode(&buf);
+        assert!(
+            s.len() > PEEK_PREFIX_BYTES + 2 * VALIDATE_CHUNK_BYTES,
+            "len={}",
+            s.len()
+        );
+        s
+    }
+
+    fn jpeg_with_big_app_segment(w: u32, h: u32) -> String {
+        let raw = BASE64.decode(make_jpeg(w, h)).unwrap();
+        assert_eq!(&raw[..2], &[0xFF, 0xD8]);
+        let mut out = Vec::with_capacity(raw.len() + 60_004);
+        out.extend_from_slice(&raw[..2]);
+        out.extend_from_slice(&[0xFF, 0xEF]);
+        out.extend_from_slice(&60002u16.to_be_bytes());
+        out.extend(std::iter::repeat_n(0u8, 60_000));
+        out.extend_from_slice(&raw[2..]);
+        BASE64.encode(&out)
+    }
+
+    fn make_webp(w: u32, h: u32) -> String {
+        use image::{Rgb, RgbImage};
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                img.put_pixel(x, y, Rgb([(x % 256) as u8, (y % 256) as u8, 128]));
+            }
+        }
+        let mut buf = Vec::new();
+        img.write_to(&mut Cursor::new(&mut buf), ImageFormat::WebP)
+            .unwrap();
+        BASE64.encode(&buf)
+    }
+
+    #[test]
+    fn peek_prefix_matches_full_decode_for_formats() {
+        let cases = [
+            ("png", big_png(), (1206, 2622)),
+            ("jpeg", make_jpeg(1500, 900), (1500, 900)),
+            ("png", make_png(64, 48), (64, 48)),
+            ("jpeg", make_jpeg(64, 48), (64, 48)),
+            ("webp", make_webp(1000, 700), (1000, 700)),
+            ("webp", make_webp(32, 16), (32, 16)),
+        ];
+        for (fmt, s, dims) in cases {
+            assert_eq!(
+                peek_dimensions(fmt, &s),
+                Some(dims),
+                "{fmt} len={}",
+                s.len()
+            );
+            assert_eq!(
+                peek_dimensions(fmt, &s),
+                peek_dimensions_full_decode(fmt, &s)
+            );
+        }
+    }
+
+    #[test]
+    fn peek_falls_back_when_jpeg_sof_beyond_prefix() {
+        let s = jpeg_with_big_app_segment(300, 200);
+        assert!(s.len() > PEEK_PREFIX_BYTES);
+        let prefix = BASE64.decode(&s.as_bytes()[..PEEK_PREFIX_BYTES]).unwrap();
+        assert_eq!(read_dimensions("jpeg", &prefix), None); // proves the fallback path ran
+        assert_eq!(peek_dimensions("jpeg", &s), Some((300, 200)));
+    }
+
+    #[test]
+    fn peek_rejects_valid_prefix_with_invalid_tail() {
+        let mut s = big_png();
+        s.push_str("!!!!");
+        assert!(BASE64.decode(&s).is_err());
+        assert_eq!(peek_dimensions("png", &s), None);
+        assert_eq!(estimate_image_tokens("image/png", &s), IMAGE_TOKEN_FALLBACK);
+    }
+
+    #[test]
+    fn peek_rejects_padding_at_non_last_chunk_end() {
+        for end in [PEEK_PREFIX_BYTES, PEEK_PREFIX_BYTES + VALIDATE_CHUNK_BYTES] {
+            let mut s = big_png();
+            s.replace_range(end - 2..end, "==");
+            assert!(BASE64.decode(&s).is_err(), "end={end}");
+            assert_eq!(peek_dimensions("png", &s), None, "end={end}");
+        }
+    }
+
+    #[test]
+    fn peek_matches_full_on_bad_final_padding() {
+        let mut raw = BASE64.decode(big_png()).unwrap();
+        while raw.len() % 3 == 0 {
+            raw.push(0);
+        }
+        let good = BASE64.encode(&raw);
+        assert!(good.ends_with('='));
+        assert!(peek_dimensions("png", &good).is_some());
+        assert_peek_matches_full(&good);
+
+        let mut a = good.clone();
+        a.pop();
+        let first_pad = good.find('=').unwrap();
+        let mut b = good.clone();
+        b.replace_range(first_pad - 1..first_pad, "B");
+        for v in [a, b] {
+            assert!(BASE64.decode(&v).is_err());
+            assert_eq!(peek_dimensions("png", &v), None);
+            assert_peek_matches_full(&v);
+        }
+    }
+
+    #[test]
+    fn peek_does_not_panic_on_multibyte_at_prefix_boundary() {
+        let s = format!("{}é{}", "A".repeat(PEEK_PREFIX_BYTES - 1), "A".repeat(1000));
+        assert_eq!(peek_dimensions("png", &s), None);
+    }
+
+    #[test]
+    fn peek_matches_full_around_prefix_boundary() {
+        let s = big_png();
+        for len in [
+            65535,
+            65536,
+            65537,
+            65540,
+            PEEK_PREFIX_BYTES + VALIDATE_CHUNK_BYTES + 1,
+        ] {
+            assert_peek_matches_full(&s[..len]);
+        }
+        assert_peek_matches_full(&s);
     }
 
     #[test]
