@@ -2823,6 +2823,15 @@ fn history_reasoning_content(
     }
 }
 
+/// 历史 assistant 消息没有正文时（只有 tool_use，或 thinking 被丢弃）填入的占位内容。
+///
+/// Kiro 要求 content 不能为空，所以必须填点什么。这里不用单个空格：历史里大量
+/// “空格 + tool_use” 的回合会让 gpt-5.x 系模型在发起工具调用前先照抄一个空格，
+/// 空格之后经常跟着无关的垃圾 token 和泄漏的工具调用头（形如 `天天中彩票 to=functions.Edit`），
+/// 这段文本会作为 text block 返回给客户端，再被写回历史，越滚越多。
+/// 同一请求重放对比：单个空格 5/17 次出现这类文本；换成 "." 后 0/20，且模型不会照抄占位。
+pub(crate) const EMPTY_ASSISTANT_CONTENT_PLACEHOLDER: &str = ".";
+
 /// Convert history without presenting reasoning as assistant answer text.
 fn convert_assistant_message(
     msg: &super::types::Message,
@@ -2912,7 +2921,7 @@ fn convert_assistant_message(
     let final_content = if segments.is_empty()
         && (!tool_uses.is_empty() || dropped_thinking > 0 || dropped_redacted > 0)
     {
-        " ".to_string()
+        EMPTY_ASSISTANT_CONTENT_PLACEHOLDER.to_string()
     } else {
         segments.join("\n\n")
     };
@@ -2949,7 +2958,8 @@ fn merge_assistant_messages(
         let converted =
             convert_assistant_message(msg, tool_name_map, mode, purpose, keep_thinking)?;
         let am = converted.assistant_response_message;
-        if !am.content.trim().is_empty() {
+        // 单条转换在没有正文时会填占位符，合并时要当作没有正文跳过，不能拼进结果
+        if !am.content.trim().is_empty() && am.content != EMPTY_ASSISTANT_CONTENT_PLACEHOLDER {
             content_parts.push(am.content);
         }
         if let Some(tus) = am.tool_uses {
@@ -2958,7 +2968,7 @@ fn merge_assistant_messages(
     }
 
     let content = if content_parts.is_empty() {
-        " ".to_string()
+        EMPTY_ASSISTANT_CONTENT_PLACEHOLDER.to_string()
     } else {
         content_parts.join("\n\n")
     };
@@ -4845,8 +4855,8 @@ mod tests {
             "content 不应为空"
         );
         assert_eq!(
-            result.assistant_response_message.content, " ",
-            "仅 tool_use 时应使用 ' ' 占位符"
+            result.assistant_response_message.content, EMPTY_ASSISTANT_CONTENT_PLACEHOLDER,
+            "仅 tool_use 时应使用占位符"
         );
 
         // 验证 tool_uses 被正确保留
@@ -5584,7 +5594,7 @@ mod tests {
             assert!(assistants.iter().any(|c| c == "first task done"));
             assert_eq!(
                 assistants.last().map(String::as_str),
-                Some(" "),
+                Some(EMPTY_ASSISTANT_CONTENT_PLACEHOLDER),
                 "thinking-only tool turns need a nonempty content placeholder"
             );
             let wire = serde_json::to_value(&r.conversation_state).unwrap();
@@ -5616,7 +5626,10 @@ mod tests {
             }));
             let assistants = assistant_contents(&r);
             assert!(!assistants.iter().any(|c| c.contains("<thinking>")), "{assistants:?}");
-            assert_eq!(assistants, vec![" ".to_string(), "all done".to_string()]);
+            assert_eq!(
+                assistants,
+                vec![EMPTY_ASSISTANT_CONTENT_PLACEHOLDER.to_string(), "all done".to_string()]
+            );
         }
 
         #[test]
@@ -6254,7 +6267,7 @@ mod native_history_reasoning_tests {
     fn redacted_reasoning_roundtrips_without_double_encoding() {
         let m = message(json!([{"type":"redacted_thinking","data":"c2VjcmV0"}]));
         let wire = serde_json::to_value(convert(&[&m], ConversionPurpose::Generate, true)).unwrap();
-        assert_eq!(wire["content"], " ");
+        assert_eq!(wire["content"], EMPTY_ASSISTANT_CONTENT_PLACEHOLDER);
         assert_eq!(wire["reasoningContent"], json!({"redactedContent":"c2VjcmV0"}));
         let roundtrip: AssistantMessage = serde_json::from_value(wire).unwrap();
         assert_eq!(roundtrip.reasoning_content, Some(KiroReasoningContent::RedactedContent("c2VjcmV0".into())));
@@ -6273,7 +6286,7 @@ mod native_history_reasoning_tests {
             let m = message(json!([block]));
             let a = convert(&[&m], ConversionPurpose::Generate, true);
             assert!(a.reasoning_content.is_none());
-            assert_eq!(a.content, " ");
+            assert_eq!(a.content, EMPTY_ASSISTANT_CONTENT_PLACEHOLDER);
         }
     }
 
@@ -6287,13 +6300,13 @@ mod native_history_reasoning_tests {
             let m = message(blocks);
             let a = convert(&[&m], ConversionPurpose::Generate, true);
             assert!(a.reasoning_content.is_none());
-            assert_eq!(a.content, " ");
+            assert_eq!(a.content, EMPTY_ASSISTANT_CONTENT_PLACEHOLDER);
         }
         let a = message(json!([unsigned]));
         let b = message(json!([signed]));
         for messages in [&[&a, &b][..], &[&b, &a][..]] {
             let m = convert(messages, ConversionPurpose::Generate, true);
-            assert_eq!(m.content, " ");
+            assert_eq!(m.content, EMPTY_ASSISTANT_CONTENT_PLACEHOLDER);
             assert!(m.reasoning_content.is_none());
         }
     }
