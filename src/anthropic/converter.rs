@@ -2825,12 +2825,16 @@ fn history_reasoning_content(
 
 /// 历史 assistant 消息没有正文时（只有 tool_use，或 thinking 被丢弃）填入的占位内容。
 ///
-/// Kiro 要求 content 不能为空，所以必须填点什么。这里不用单个空格：历史里大量
-/// “空格 + tool_use” 的回合会让 gpt-5.x 系模型在发起工具调用前先照抄一个空格，
-/// 空格之后经常跟着无关的垃圾 token 和泄漏的工具调用头（形如 `天天中彩票 to=functions.Edit`），
-/// 这段文本会作为 text block 返回给客户端，再被写回历史，越滚越多。
-/// 同一请求重放对比：单个空格 5/17 次出现这类文本；换成 "." 后 0/20，且模型不会照抄占位。
-pub(crate) const EMPTY_ASSISTANT_CONTENT_PLACEHOLDER: &str = ".";
+/// 用空字符串，不填任何可见字符。`content` 字段本身必须存在（`AssistantMessage::content`
+/// 总会序列化），但内容可以为空：只有 tool_use、content 为 "" 的历史消息，
+/// Kiro 对 Claude 系和 gpt-5.x 系模型都正常返回，不会 422。
+///
+/// 不用单个空格：历史里大量“空格 + tool_use”的回合会让 gpt-5.x 系模型在发起工具调用前
+/// 先照抄一个空格，空格之后经常跟着无关的垃圾 token 和泄漏的工具调用头
+/// （形如 `天天中彩票 to=functions.Edit`），这段文本会作为 text block 返回给客户端，
+/// 再被写回历史，越滚越多。同一请求重放对比：单个空格 5/17 次出现这类文本；
+/// 空字符串 0/24，"." 0/20，两者模型都不会在工具调用前输出文字。
+pub(crate) const EMPTY_ASSISTANT_CONTENT_PLACEHOLDER: &str = "";
 
 /// Convert history without presenting reasoning as assistant answer text.
 fn convert_assistant_message(
@@ -2917,7 +2921,7 @@ fn convert_assistant_message(
     if !text_run.is_empty() {
         segments.push(text_run);
     }
-    // 注意: Kiro API 要求 content 字段不能为空，当只有 tool_use（或 thinking 被丢掉）时需要占位符
+    // 只有 tool_use（或 thinking 被丢掉）时 content 用占位（空字符串），字段本身保留
     let final_content = if segments.is_empty()
         && (!tool_uses.is_empty() || dropped_thinking > 0 || dropped_redacted > 0)
     {
@@ -4832,7 +4836,6 @@ mod tests {
         use super::super::types::Message as AnthropicMessage;
 
         // 测试仅包含 tool_use 的 assistant 消息（无 text 块）
-        // Kiro API 要求 content 字段不能为空
         let msg = AnthropicMessage {
             role: "assistant".to_string(),
             content: serde_json::json!([
@@ -4849,11 +4852,6 @@ mod tests {
         )
         .expect("应该成功转换");
 
-        // 验证 content 不为空（使用占位符）
-        assert!(
-            !result.assistant_response_message.content.is_empty(),
-            "content 不应为空"
-        );
         assert_eq!(
             result.assistant_response_message.content, EMPTY_ASSISTANT_CONTENT_PLACEHOLDER,
             "仅 tool_use 时应使用占位符"
