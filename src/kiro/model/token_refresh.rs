@@ -68,6 +68,8 @@ pub struct RegisterClientRequest {
     pub scopes: Vec<String>,
     pub grant_types: Vec<String>,
     pub issuer_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_uris: Option<Vec<String>>,
 }
 
 /// 注册 OIDC 客户端响应体
@@ -76,6 +78,10 @@ pub struct RegisterClientRequest {
 pub struct RegisterClientResponse {
     pub client_id: String,
     pub client_secret: String,
+    #[serde(default)]
+    pub authorization_endpoint: Option<String>,
+    #[serde(default)]
+    pub token_endpoint: Option<String>,
     // 上游字段，仅用于完整反序列化记录；当前流程不依赖具体值
     #[allow(dead_code)]
     pub client_id_issued_at: Option<i64>,
@@ -113,6 +119,18 @@ pub struct CreateTokenRequest {
     pub client_secret: String,
     pub grant_type: String,
     pub device_code: String,
+}
+
+/// 授权码换取 Token 请求体（AWS SSO OIDC authorization_code + PKCE）
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthCodeTokenRequest {
+    pub client_id: String,
+    pub client_secret: String,
+    pub grant_type: String,
+    pub code: String,
+    pub redirect_uri: String,
+    pub code_verifier: String,
 }
 
 /// 轮询 Token 响应体

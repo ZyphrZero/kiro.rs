@@ -255,8 +255,16 @@ function ModelRow({
         </Button>
       </div>
 
-      {(model.maxInputTokens != null || model.maxOutputTokens != null) && (
+      {(model.rateMultiplier != null ||
+        model.maxInputTokens != null ||
+        model.maxOutputTokens != null ||
+        (model.supportedEfforts?.length ?? 0) > 0) && (
         <div className="mt-2 flex flex-wrap gap-1.5">
+          {model.rateMultiplier != null && (
+            <Badge variant="secondary" className="tabular-nums">
+              {formatRate(model.rateMultiplier)} {model.rateUnit || 'Credit'}
+            </Badge>
+          )}
           {model.maxInputTokens != null && (
             <Badge variant="secondary" className="tabular-nums">
               输入 {formatNumber(model.maxInputTokens)}
@@ -265,6 +273,11 @@ function ModelRow({
           {model.maxOutputTokens != null && (
             <Badge variant="secondary" className="tabular-nums">
               输出 {formatNumber(model.maxOutputTokens)}
+            </Badge>
+          )}
+          {(model.supportedEfforts?.length ?? 0) > 0 && (
+            <Badge variant="secondary" title="上游声明支持的 effort 档位">
+              effort {model.supportedEfforts!.join(' / ')}
             </Badge>
           )}
         </div>
@@ -313,6 +326,11 @@ function TestResult({ result }: { result: ModelTestResult }) {
       </pre>
     </div>
   )
+}
+
+/** 倍率：整数不带小数，其余最多保留 2 位（1 → "1x"，1.3 → "1.3x"，0.25 → "0.25x"） */
+function formatRate(value: number) {
+  return `${Number(value.toFixed(2))}x`
 }
 
 function formatCredit(value: number) {

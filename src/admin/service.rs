@@ -33,7 +33,8 @@ use crate::kiro::model::requests::kiro::KiroRequest;
 use crate::kiro::parser::decoder::EventStreamDecoder;
 use crate::kiro::provider::KiroProvider;
 use crate::kiro::token_manager::{
-    priority_key, IdcReloginCredentials, MultiTokenManager, ProxyRotationUpdate, RefreshTokenInvalidError,
+    priority_key, ExternalIdpReloginCredentials, IdcReloginCredentials, MultiTokenManager,
+    ProxyRotationUpdate, RefreshTokenInvalidError,
 };
 use crate::model::config::Config;
 
@@ -48,7 +49,8 @@ use super::types::{
     AddCredentialResponse, ApiDomainConfig, AssignProxyRequest, AssignRoundRobinResponse,
     AuditSuspendedRequest, AuditSuspendedResponse, AvailableModelItem, AvailableModelsResponse, BalanceResponse, BatchAddProxyRequest,
     BatchImportEvent, CacheMeteringConfigResponse, CacheMeteringStatsResponse,
-    CheckRateLimitRequest, CredentialMetadataDetail, CredentialMetadataSchemaConfig,
+    CheckRateLimitRequest, CompleteSocialLoginRequest, CredentialMetadataDetail,
+    CredentialMetadataSchemaConfig,
     CredentialStateCounts, CredentialStatusItem, CredentialsExportResponse, CredentialsQuery,
     CredentialsStatusResponse, CustomHeadersConfigResponse, CustomModelItem, CustomModelsConfigResponse, EnableOverageAllResult,
     ExportedAccount, ExportedCredentials, GitHubRateLimitInfo, ImageUpdateResponse,
@@ -182,6 +184,7 @@ fn available_models_response(
         .models
         .into_iter()
         .map(|model| {
+            let supported_efforts = model.supported_efforts();
             let (max_input_tokens, max_output_tokens) = model
                 .token_limits
                 .map(|limits| (limits.max_input_tokens, limits.max_output_tokens))
@@ -192,6 +195,9 @@ fn available_models_response(
                 description: model.description,
                 max_input_tokens,
                 max_output_tokens,
+                rate_multiplier: model.rate_multiplier,
+                rate_unit: model.rate_unit,
+                supported_efforts,
             }
         })
         .collect();
@@ -352,16 +358,18 @@ pub struct AdminService {
     quota_alerts: Result<Arc<QuotaAlerts>, String>,
 }
 
-/// Social 登录会话状态
+/// Social / Portal 登录会话状态
 struct SocialAuthSession {
     auth_endpoint: String,
-    /// 发起时生成的 state，用于 CSRF 验证
+    /// 发起时生成的 state，用于 Social 流程 CSRF 验证
     state: String,
     code_verifier: String,
     redirect_uri: String,
     expires_at: DateTime<Utc>,
-    /// 收到 OAuth 回调时的数据（code + login_option + path）
-    callback_rx: tokio::sync::Mutex<tokio::sync::oneshot::Receiver<social::OAuthCallbackData>>,
+    /// 回调状态机上下文（本地回调服务器与远程手动完成共享 leg-2 状态）
+    callback_ctx: Arc<social::PortalCallbackContext>,
+    /// 收到 OAuth 回调时的最终结果（Social / ExternalIdp / AwsIdc / Error）
+    callback_rx: tokio::sync::Mutex<tokio::sync::oneshot::Receiver<social::PortalCallbackResult>>,
     cred_template: KiroCredentials,
     proxy: Option<ProxyConfig>,
     /// Drop 时自动关闭回调服务器并释放端口
@@ -952,6 +960,8 @@ impl AdminService {
                     balance,
                     balance_updated_at,
                     created_at: entry.created_at,
+                    region: entry.region,
+                    start_url: entry.start_url,
                 }
             })
             .collect();
@@ -4385,15 +4395,32 @@ impl AdminService {
         }
     }
 
-    // ── Social 登录（Portal PKCE OAuth）────────────────────────────────────────
+    // ── Social / Portal 登录（PKCE OAuth，支持 Google / GitHub 与 Organization 邮箱）──
 
-    /// 发起 Social 登录，返回 portal URL 供用户在浏览器打开
+    /// 发起 Portal 登录，返回 portal URL 供用户在浏览器打开
     ///
-    /// 始终在服务端本机启动临时 TCP 回调服务器，redirect_uri 为 `http://127.0.0.1:{port}`。
+    /// 始终在服务端本机启动临时 TCP 回调服务器（同时监听 127.0.0.1 与 [::1]），
+    /// `redirect_uri` 为 `http://localhost:{port}`（兼容 Social、Microsoft Entra ID / Okta、AWS IdC）。
     /// 本机浏览器授权后自动完成；远程访问时用户从地址栏复制回调 URL，经 `complete_social_login` 手动完成。
     pub async fn start_social_login(
         &self,
         req: StartSocialLoginRequest,
+    ) -> Result<StartSocialLoginResponse, AdminServiceError> {
+        let cred_template = KiroCredentials {
+            auth_method: Some("social".to_string()),
+            priority: req.priority,
+            email: req.email.clone(),
+            proxy_url: req.proxy_url.clone(),
+            ..Default::default()
+        };
+        self.begin_portal_login(req, cred_template, None).await
+    }
+
+    async fn begin_portal_login(
+        &self,
+        req: StartSocialLoginRequest,
+        cred_template: KiroCredentials,
+        relogin_target_id: Option<u64>,
     ) -> Result<StartSocialLoginResponse, AdminServiceError> {
         let global_proxy = self.token_manager.proxy();
         let proxy = req
@@ -4409,26 +4436,26 @@ impl AdminService {
         let (code_verifier, code_challenge) = social::generate_pkce();
         let state = uuid::Uuid::new_v4().to_string();
 
-        let (tx, rx) = tokio::sync::oneshot::channel::<social::OAuthCallbackData>();
-
-        // 启动本地 TCP 回调服务器（本地模式）
-        // 远程访问时用户须从浏览器地址栏复制回调 URL，通过 complete_social_login 接口手动完成
-        let (port, server_handle) = social::start_callback_server(tx)
+        let (port, v4_listener, v6_listener) = social::bind_available_port()
             .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
 
-        let redirect_uri = format!("http://127.0.0.1:{}", port);
+        let callback_ctx = Arc::new(social::PortalCallbackContext {
+            port,
+            expected_social_state: state.clone(),
+            leg2: Arc::new(Mutex::new(None)),
+            config: self.token_manager.config().clone(),
+            proxy: proxy.clone(),
+        });
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<social::PortalCallbackResult>();
+        let server_handle =
+            social::start_callback_server(v4_listener, v6_listener, Arc::clone(&callback_ctx), tx);
+
+        let redirect_uri = format!("http://localhost:{}", port);
         let portal_url = social::build_portal_url(&state, &code_challenge, &redirect_uri);
 
         let expires_at = Utc::now() + Duration::minutes(10);
         let session_id = uuid::Uuid::new_v4().to_string();
-
-        let cred_template = KiroCredentials {
-            auth_method: Some("social".to_string()),
-            priority: req.priority,
-            email: req.email,
-            proxy_url: req.proxy_url,
-            ..Default::default()
-        };
 
         let session = SocialAuthSession {
             auth_endpoint,
@@ -4436,11 +4463,12 @@ impl AdminService {
             code_verifier,
             redirect_uri,
             expires_at,
+            callback_ctx,
             callback_rx: tokio::sync::Mutex::new(rx),
             cred_template,
             proxy,
             _server_handle: server_handle,
-            relogin_target_id: None,
+            relogin_target_id,
         };
 
         self.social_sessions
@@ -4454,7 +4482,7 @@ impl AdminService {
         })
     }
 
-    /// 轮询一次 Social 登录状态
+    /// 轮询一次 Social / Organization 登录状态
     pub async fn poll_social_login(
         &self,
         session_id: &str,
@@ -4466,7 +4494,7 @@ impl AdminService {
             Expired,
             Closed,
             Pending,
-            Received(social::OAuthCallbackData),
+            Received(social::PortalCallbackResult),
         }
 
         let outcome = {
@@ -4498,7 +4526,7 @@ impl AdminService {
             PollOutcome::Closed => {
                 self.social_sessions.lock().remove(session_id);
                 return Err(AdminServiceError::InternalError(
-                    "Social 登录回调服务器已关闭，请重新发起登录".to_string(),
+                    "登录回调服务器已关闭，请重新发起登录".to_string(),
                 ));
             }
             PollOutcome::Received(callback) => {
@@ -4507,25 +4535,28 @@ impl AdminService {
         }
     }
 
-    /// 内部：完成 Social 登录的 token 兑换和凭据创建（供轮询回调和手动完成共用）
-    ///
-    /// 调用前须确认 session 存在且未过期。会在内部做 state CSRF 校验。
+    /// 内部：完成 Portal 登录的 token 兑换和凭据创建（支持 Social / ExternalIdp / AwsIdc）
     async fn do_complete_social_login(
         &self,
         session_id: &str,
-        callback: social::OAuthCallbackData,
+        callback: social::PortalCallbackResult,
     ) -> Result<PollIdcLoginResponse, AdminServiceError> {
-        // 先做 CSRF 校验（不移除 session，校验失败时保持 session 可继续轮询）
-        {
+        if let social::PortalCallbackResult::Error(msg) = callback {
+            self.social_sessions.lock().remove(session_id);
+            return Err(AdminServiceError::InternalError(msg));
+        }
+
+        // Social 流程先做 CSRF state 校验（校验失败时不移除 session，保持可继续轮询）
+        if let social::PortalCallbackResult::Social { ref state, .. } = callback {
             let sessions = self.social_sessions.lock();
             let s = sessions
                 .get(session_id)
                 .ok_or(AdminServiceError::NotFound { id: 0 })?;
-            if callback.state != s.state {
+            if state != &s.state {
                 tracing::warn!(
                     "Social 登录 state 不匹配（期望 {}, 收到 {}），已拒绝",
                     s.state,
-                    callback.state
+                    state
                 );
                 return Err(AdminServiceError::InternalError(
                     "OAuth state 不匹配，请重新发起登录".to_string(),
@@ -4542,82 +4573,267 @@ impl AdminService {
 
         let config = self.token_manager.config();
 
-        // 构建完整的 redirect_uri（与 IDE 行为一致）
-        let full_redirect_uri = if callback.login_option.is_empty() {
-            format!("{}{}", session.redirect_uri, callback.path)
-        } else {
-            format!(
-                "{}{}?login_option={}",
-                session.redirect_uri,
-                callback.path,
-                urlencoding::encode(&callback.login_option),
-            )
-        };
+        match callback {
+            social::PortalCallbackResult::Social {
+                code,
+                login_option,
+                path,
+                ..
+            } => {
+                let full_redirect_uri = if login_option.is_empty() {
+                    format!("{}{}", session.redirect_uri, path)
+                } else {
+                    format!(
+                        "{}{}?login_option={}",
+                        session.redirect_uri,
+                        path,
+                        urlencoding::encode(&login_option),
+                    )
+                };
 
-        let token = social::exchange_code_for_token(
-            &session.auth_endpoint,
-            &callback.code,
-            &session.code_verifier,
-            &full_redirect_uri,
-            config,
-            session.proxy.as_ref(),
-        )
-        .await
-        .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
-
-        // 重新登录模式：更新已有凭据而非创建新凭据
-        if let Some(target_id) = session.relogin_target_id {
-            let refresh_token = token.refresh_token.ok_or_else(|| {
-                AdminServiceError::InternalError(
-                    "Social 登录未返回 refreshToken，无法更新凭据".to_string(),
+                let token = social::exchange_code_for_token(
+                    &session.auth_endpoint,
+                    &code,
+                    &session.code_verifier,
+                    &full_redirect_uri,
+                    config,
+                    session.proxy.as_ref(),
                 )
-            })?;
-            self.do_relogin_update(target_id, refresh_token)
+                .await
                 .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
-            tracing::info!("Social 重新登录成功，凭据 #{} Token 已更新", target_id);
-            return Ok(PollIdcLoginResponse::Success {
-                credential_id: target_id,
-            });
+
+                if let Some(target_id) = session.relogin_target_id {
+                    let refresh_token = token.refresh_token.ok_or_else(|| {
+                        AdminServiceError::InternalError(
+                            "Social 登录未返回 refreshToken，无法更新凭据".to_string(),
+                        )
+                    })?;
+                    self.do_relogin_update(target_id, refresh_token)
+                        .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+                    tracing::info!("Social 重新登录成功，凭据 #{} Token 已更新", target_id);
+                    return Ok(PollIdcLoginResponse::Success {
+                        credential_id: target_id,
+                    });
+                }
+
+                let mut new_cred = session.cred_template;
+                new_cred.access_token = Some(token.access_token);
+                new_cred.refresh_token = token.refresh_token;
+                new_cred.expires_at = token.expires_at.or_else(|| {
+                    token
+                        .expires_in
+                        .map(|secs| (Utc::now() + Duration::seconds(secs)).to_rfc3339())
+                });
+                if let Some(arn) = token.profile_arn {
+                    new_cred.profile_arn = Some(arn);
+                }
+
+                let credential_id = self
+                    .token_manager
+                    .add_credential(new_cred)
+                    .await
+                    .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+
+                if let Err(e) = self.get_balance(credential_id).await {
+                    tracing::warn!("Social 登录后刷新余额失败（不影响登录）: {}", e);
+                }
+
+                tracing::info!("Social 登录成功，已添加凭据 #{}", credential_id);
+                Ok(PollIdcLoginResponse::Success { credential_id })
+            }
+
+            social::PortalCallbackResult::ExternalIdp {
+                code,
+                code_verifier,
+                token_endpoint,
+                issuer_url,
+                client_id,
+                scopes,
+                redirect_uri,
+                region,
+            } => {
+                let token = social::exchange_external_idp_code(
+                    &token_endpoint,
+                    &client_id,
+                    &code,
+                    &code_verifier,
+                    &redirect_uri,
+                    &scopes,
+                    config,
+                    session.proxy.as_ref(),
+                )
+                .await
+                .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+
+                let refresh_token = token.refresh_token.filter(|s| !s.is_empty());
+                let expires_at = token
+                    .expires_in
+                    .map(|secs| (Utc::now() + Duration::seconds(secs)).to_rfc3339());
+                let provider = social::external_idp_provider_for(&issuer_url).to_string();
+                let jwt_email = social::extract_email_from_jwt(&token.access_token);
+
+                if let Some(target_id) = session.relogin_target_id {
+                    let rt = refresh_token.ok_or_else(|| {
+                        AdminServiceError::InternalError(
+                            "企业 SSO 登录未返回 refreshToken，无法更新凭据".to_string(),
+                        )
+                    })?;
+                    self.token_manager
+                        .replace_external_idp_relogin_credentials(
+                            target_id,
+                            ExternalIdpReloginCredentials {
+                                access_token: token.access_token,
+                                refresh_token: rt,
+                                expires_at,
+                                client_id,
+                                token_endpoint,
+                                issuer_url,
+                                scopes: (!scopes.trim().is_empty()).then_some(scopes),
+                                region,
+                                email: jwt_email,
+                                provider,
+                            },
+                        )
+                        .await
+                        .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+                    self.invalidate_balance_cache(target_id);
+                    tracing::info!(
+                        "企业 SSO (external_idp) 重新登录成功，凭据 #{} 凭据已完整更新",
+                        target_id
+                    );
+                    return Ok(PollIdcLoginResponse::Success {
+                        credential_id: target_id,
+                    });
+                }
+
+                let mut new_cred = session.cred_template;
+                if new_cred.email.as_deref().is_none_or(|e| e.trim().is_empty()) {
+                    new_cred.email = jwt_email;
+                }
+                new_cred.auth_method = Some("external_idp".to_string());
+                new_cred.provider = Some(provider);
+                new_cred.access_token = Some(token.access_token);
+                new_cred.refresh_token = refresh_token;
+                new_cred.expires_at = expires_at;
+                new_cred.client_id = Some(client_id);
+                new_cred.token_endpoint = Some(token_endpoint);
+                new_cred.issuer_url = Some(issuer_url);
+                if !scopes.trim().is_empty() {
+                    new_cred.scopes = Some(scopes);
+                }
+                if let Some(r) = region {
+                    new_cred.region = Some(r);
+                }
+
+                let credential_id = self
+                    .token_manager
+                    .add_credential(new_cred)
+                    .await
+                    .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+
+                if let Err(e) = self.get_balance(credential_id).await {
+                    tracing::warn!("企业 SSO 登录后刷新余额失败（不影响登录）: {}", e);
+                }
+
+                tracing::info!("企业 SSO (external_idp) 登录成功，已添加凭据 #{}", credential_id);
+                Ok(PollIdcLoginResponse::Success { credential_id })
+            }
+
+            social::PortalCallbackResult::AwsIdc {
+                code,
+                code_verifier,
+                client_id,
+                client_secret,
+                token_endpoint,
+                start_url,
+                region,
+                redirect_uri,
+            } => {
+                let token = idc::exchange_auth_code_for_token(
+                    &region,
+                    token_endpoint.as_deref(),
+                    &client_id,
+                    &client_secret,
+                    &code,
+                    &code_verifier,
+                    &redirect_uri,
+                    config,
+                    session.proxy.as_ref(),
+                )
+                .await
+                .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+
+                let provider = idc_provider_for(&start_url).to_string();
+                let expires_at = token
+                    .expires_in
+                    .map(|secs| (Utc::now() + Duration::seconds(secs)).to_rfc3339());
+
+                if let Some(target_id) = session.relogin_target_id {
+                    let refresh_token = token.refresh_token.ok_or_else(|| {
+                        AdminServiceError::InvalidCredential(
+                            "IdC 登录未返回 refreshToken，无法更新凭据".to_string(),
+                        )
+                    })?;
+                    self.token_manager
+                        .replace_idc_relogin_credentials(
+                            target_id,
+                            IdcReloginCredentials {
+                                access_token: token.access_token,
+                                refresh_token,
+                                expires_at,
+                                client_id,
+                                client_secret,
+                                region,
+                                start_url,
+                                provider,
+                            },
+                        )
+                        .await
+                        .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+                    self.invalidate_balance_cache(target_id);
+                    tracing::info!("AWS IdC 重新登录成功，凭据 #{} Token 已更新", target_id);
+                    return Ok(PollIdcLoginResponse::Success {
+                        credential_id: target_id,
+                    });
+                }
+
+                let mut new_cred = session.cred_template;
+                new_cred.auth_method = Some("idc".to_string());
+                new_cred.provider = Some(provider);
+                new_cred.access_token = Some(token.access_token);
+                new_cred.refresh_token = token.refresh_token;
+                new_cred.expires_at = expires_at;
+                new_cred.client_id = Some(client_id);
+                new_cred.client_secret = Some(client_secret);
+                new_cred.start_url = Some(start_url);
+                new_cred.region = Some(region);
+
+                let credential_id = self
+                    .token_manager
+                    .add_credential(new_cred)
+                    .await
+                    .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
+
+                if let Err(e) = self.get_balance(credential_id).await {
+                    tracing::warn!("AWS IdC 登录后刷新余额失败（不影响登录）: {}", e);
+                }
+
+                tracing::info!("AWS IdC (Portal) 登录成功，已添加凭据 #{}", credential_id);
+                Ok(PollIdcLoginResponse::Success { credential_id })
+            }
+
+            social::PortalCallbackResult::Error(_) => unreachable!(),
         }
-
-        let mut new_cred = session.cred_template;
-        new_cred.access_token = Some(token.access_token);
-        new_cred.refresh_token = token.refresh_token;
-        new_cred.expires_at = token.expires_at.or_else(|| {
-            token
-                .expires_in
-                .map(|secs| (Utc::now() + Duration::seconds(secs)).to_rfc3339())
-        });
-        if let Some(arn) = token.profile_arn {
-            new_cred.profile_arn = Some(arn);
-        }
-
-        let credential_id = self
-            .token_manager
-            .add_credential(new_cred)
-            .await
-            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
-
-        // 主动刷新余额（含订阅等级 / 邮箱）并写入缓存，登录后立即可见
-        if let Err(e) = self.get_balance(credential_id).await {
-            tracing::warn!("Social 登录后刷新余额失败（不影响登录）: {}", e);
-        }
-
-        tracing::info!("Social 登录成功，已添加凭据 #{}", credential_id);
-        Ok(PollIdcLoginResponse::Success { credential_id })
     }
 
-    /// 手动完成 Social 登录：远程访问时从浏览器地址栏粘贴的回调 URL 中提取参数，直接完成 token 兑换
+    /// 手动完成 Social / Organization 登录：远程访问时从浏览器地址栏粘贴回调 URL，
+    /// 复用与本地回调服务器相同的状态机（支持两段式外部 IdP / AWS IdC 跳转）。
     pub async fn complete_social_login(
         &self,
         session_id: &str,
-        code: String,
-        state: String,
-        login_option: String,
-        path: String,
+        req: CompleteSocialLoginRequest,
     ) -> Result<PollIdcLoginResponse, AdminServiceError> {
-        // 过期检查
-        {
+        let callback_ctx = {
             let sessions = self.social_sessions.lock();
             let s = sessions
                 .get(session_id)
@@ -4625,13 +4841,39 @@ impl AdminService {
             if Utc::now() >= s.expires_at {
                 return Ok(PollIdcLoginResponse::Expired);
             }
+            Arc::clone(&s.callback_ctx)
+        };
+
+        // 优先走完整 callbackUrl 状态机（兼容 Social、ExternalIdp leg-1/leg-2、AwsIdc leg-1/leg-2）
+        if let Some(raw_url) = req.callback_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed = reqwest::Url::parse(raw_url).map_err(|_| {
+                AdminServiceError::InvalidCredential("回调 URL 格式无效，请复制完整地址栏 URL".to_string())
+            })?;
+            let path_and_query = match parsed.query() {
+                Some(q) => format!("{}?{}", parsed.path(), q),
+                None => parsed.path().to_string(),
+            };
+            return match social::process_portal_callback(&callback_ctx, &path_and_query).await {
+                social::CallbackAction::Redirect(authorize_url) => {
+                    Ok(PollIdcLoginResponse::Redirect { authorize_url })
+                }
+                social::CallbackAction::Complete(result) => {
+                    self.do_complete_social_login(session_id, result).await
+                }
+                social::CallbackAction::Ignore | social::CallbackAction::NotFound => {
+                    Err(AdminServiceError::InvalidCredential(
+                        "无法识别的回调 URL 或 state 不匹配，请确认粘贴了完整的重定向地址".to_string(),
+                    ))
+                }
+            };
         }
 
-        let callback = social::OAuthCallbackData {
-            code,
-            login_option,
-            path,
-            state,
+        // 旧客户端兼容：仅传 code/state/loginOption/path
+        let callback = social::PortalCallbackResult::Social {
+            code: req.code,
+            login_option: req.login_option,
+            path: req.path,
+            state: req.state,
         };
         self.do_complete_social_login(session_id, callback).await
     }
@@ -4879,7 +5121,7 @@ impl AdminService {
         Ok(())
     }
 
-    /// 发起 Social 重新登录（更新已有凭据的 Token 而非创建新凭据）
+    /// 发起 Social / Organization 重新登录（更新已有凭据的 Token 而非创建新凭据）
     pub async fn start_social_relogin(
         &self,
         target_id: u64,
@@ -4893,53 +5135,8 @@ impl AdminService {
             }
         }
 
-        let global_proxy = self.token_manager.proxy();
-        let proxy = req
-            .proxy_url
-            .as_deref()
-            .map(ProxyConfig::new)
-            .or(global_proxy);
-
-        let auth_endpoint = req
-            .auth_endpoint
-            .unwrap_or_else(|| social::KIRO_AUTH_ENDPOINT.to_string());
-
-        let (code_verifier, code_challenge) = social::generate_pkce();
-        let state = uuid::Uuid::new_v4().to_string();
-
-        let (tx, rx) = tokio::sync::oneshot::channel::<social::OAuthCallbackData>();
-
-        let (port, server_handle) = social::start_callback_server(tx)
-            .map_err(|e| AdminServiceError::InternalError(e.to_string()))?;
-
-        let redirect_uri = format!("http://127.0.0.1:{}", port);
-        let portal_url = social::build_portal_url(&state, &code_challenge, &redirect_uri);
-
-        let expires_at = Utc::now() + Duration::minutes(10);
-        let session_id = uuid::Uuid::new_v4().to_string();
-
-        let session = SocialAuthSession {
-            auth_endpoint,
-            state,
-            code_verifier,
-            redirect_uri,
-            expires_at,
-            callback_rx: tokio::sync::Mutex::new(rx),
-            cred_template: KiroCredentials::default(),
-            proxy,
-            _server_handle: server_handle,
-            relogin_target_id: Some(target_id),
-        };
-
-        self.social_sessions
-            .lock()
-            .insert(session_id.clone(), session);
-
-        Ok(StartSocialLoginResponse {
-            session_id,
-            portal_url,
-            expires_at: expires_at.to_rfc3339(),
-        })
+        self.begin_portal_login(req, KiroCredentials::default(), Some(target_id))
+            .await
     }
 
     /// 发起 IdC 重新登录（更新已有凭据的 Token 而非创建新凭据）
@@ -5135,6 +5332,39 @@ mod tests {
             serde_json::to_value(&response).unwrap()["selectionMode"],
             "specified"
         );
+    }
+
+    #[test]
+    fn available_models_response_exposes_rate_and_efforts() {
+        let upstream: ListAvailableModelsResponse = serde_json::from_value(serde_json::json!({
+            "models": [
+                {
+                    "modelId": "claude-sonnet-5.5",
+                    "rateMultiplier": 1.3,
+                    "rateUnit": "Credit",
+                    "additionalModelRequestFieldsSchema": {
+                        "properties": { "output_config": { "properties": { "effort": {
+                            "enum": ["low", "high", "max"]
+                        }}}}
+                    }
+                },
+                { "modelId": "plain" }
+            ]
+        }))
+        .unwrap();
+
+        let response = available_models_response(1, ModelSelectionMode::Priority, upstream);
+        let json = serde_json::to_value(&response).unwrap();
+
+        assert_eq!(json["models"][0]["rateMultiplier"], 1.3);
+        assert_eq!(json["models"][0]["rateUnit"], "Credit");
+        assert_eq!(
+            json["models"][0]["supportedEfforts"],
+            serde_json::json!(["low", "high", "max"])
+        );
+        // 上游没给的字段整体省略，保持对旧前端兼容
+        assert!(json["models"][1].get("rateMultiplier").is_none());
+        assert!(json["models"][1].get("supportedEfforts").is_none());
     }
 
     #[test]

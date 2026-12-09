@@ -198,6 +198,12 @@ pub struct CredentialStatusItem {
     /// 凭据添加（创建）时间（RFC3339 格式）；旧凭据缺失时为 None
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    /// SSO / Auth Region。重新登录时回填 AWS Region。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// SSO Start URL。重新登录时回填。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_url: Option<String>,
 }
 
 /// 单个凭据 metadata 字段的可展示信息。
@@ -546,6 +552,15 @@ pub struct AvailableModelItem {
     /// 最大输出 Token 数
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<i64>,
+    /// 计费倍率（上游 `rateMultiplier`）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_multiplier: Option<f64>,
+    /// 计费单位（上游 `rateUnit`，如 "Credit"）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_unit: Option<String>,
+    /// 上游声明可用的 effort 档位；未声明时省略
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub supported_efforts: Vec<String>,
 }
 
 /// 真实模型请求测试参数。
@@ -1397,7 +1412,7 @@ pub struct StartIdcLoginResponse {
     pub poll_interval: i64,
 }
 
-/// 轮询 IdC 登录状态响应
+/// 轮询 IdC / Portal 登录状态响应
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase", tag = "status")]
 pub enum PollIdcLoginResponse {
@@ -1407,6 +1422,12 @@ pub enum PollIdcLoginResponse {
     Success { credential_id: u64 },
     #[serde(rename = "expired")]
     Expired,
+    /// 远程手动完成场景：Organization 第一段回调解析完成后，需要用户继续打开 IdP 授权页
+    #[serde(rename = "redirect")]
+    Redirect {
+        #[serde(rename = "authorizeUrl")]
+        authorize_url: String,
+    },
 }
 
 // ============ Social 登录（Portal PKCE OAuth） ============
@@ -1441,15 +1462,20 @@ pub struct StartSocialLoginResponse {
     pub expires_at: String,
 }
 
-/// 手动完成 Social 登录请求（远程访问场景：从浏览器地址栏复制回调 URL）
+/// 手动完成 Social / Organization 登录请求（远程访问场景：从浏览器地址栏复制回调 URL）
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompleteSocialLoginRequest {
-    /// OAuth 授权码（从回调 URL 的 code 参数提取）
+    /// 原始回调 URL（推荐，同时支持 Social 与 Organization 两段式回调）
+    #[serde(default)]
+    pub callback_url: Option<String>,
+    /// OAuth 授权码（旧客户端兼容字段，从回调 URL 的 code 参数提取）
+    #[serde(default)]
     pub code: String,
-    /// OAuth state（从回调 URL 的 state 参数提取，用于 CSRF 校验）
+    /// OAuth state（旧客户端兼容字段，从回调 URL 的 state 参数提取，用于 CSRF 校验）
+    #[serde(default)]
     pub state: String,
-    /// 登录选项（从回调 URL 的 login_option 参数提取，可为空）
+    /// 登录选项（旧客户端兼容字段，从回调 URL 的 login_option 参数提取，可为空）
     #[serde(default)]
     pub login_option: String,
     /// 回调 URL 的路径（如 /oauth/callback）

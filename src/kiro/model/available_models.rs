@@ -34,6 +34,42 @@ pub struct UpstreamModel {
     /// Token 限额信息（可能不存在）
     #[serde(default)]
     pub token_limits: Option<TokenLimits>,
+
+    /// 计费倍率（上游 `rateMultiplier`，可能不存在）
+    #[serde(default)]
+    pub rate_multiplier: Option<f64>,
+
+    /// 计费单位（上游 `rateUnit`，如 "Credit"，可能不存在）
+    #[serde(default)]
+    pub rate_unit: Option<String>,
+
+    /// 模型请求字段 JSON Schema（上游 `additionalModelRequestFieldsSchema`）。
+    ///
+    /// 仅用于提取 `output_config.effort` 的可选档位，见 [`UpstreamModel::supported_efforts`]。
+    #[serde(default)]
+    pub additional_model_request_fields_schema: Option<serde_json::Value>,
+}
+
+impl UpstreamModel {
+    /// 上游声明该模型接受的 `output_config.effort` 档位，保持上游给出的顺序。
+    ///
+    /// Schema 缺失或没有声明 effort 枚举（如 `auto`、GPT 系列）时返回空。
+    pub fn supported_efforts(&self) -> Vec<String> {
+        self.additional_model_request_fields_schema
+            .as_ref()
+            .and_then(|schema| {
+                schema
+                    .pointer("/properties/output_config/properties/effort/enum")
+                    .and_then(|value| value.as_array())
+            })
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 /// 模型 Token 限额
@@ -105,5 +141,67 @@ mod tests {
         // 缺少 models 字段时回退为空数组
         let resp: ListAvailableModelsResponse = serde_json::from_str(r#"{}"#).unwrap();
         assert!(resp.models.is_empty());
+    }
+
+    #[test]
+    fn test_deserialize_rate_and_effort_schema() {
+        let json = r#"{
+            "models": [
+                {
+                    "modelId": "claude-sonnet-5.5",
+                    "rateMultiplier": 1.3,
+                    "rateUnit": "Credit",
+                    "additionalModelRequestFieldsSchema": {
+                        "type": "object",
+                        "properties": {
+                            "output_config": {
+                                "type": "object",
+                                "properties": {
+                                    "effort": {
+                                        "type": "string",
+                                        "enum": ["low", "medium", "high", "xhigh", "max"]
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                {
+                    "modelId": "auto",
+                    "rateMultiplier": 1.0,
+                    "rateUnit": "Credit",
+                    "additionalModelRequestFieldsSchema": null
+                },
+                { "modelId": "plain" }
+            ]
+        }"#;
+        let resp: ListAvailableModelsResponse = serde_json::from_str(json).unwrap();
+
+        let sonnet = &resp.models[0];
+        assert_eq!(sonnet.rate_multiplier, Some(1.3));
+        assert_eq!(sonnet.rate_unit.as_deref(), Some("Credit"));
+        assert_eq!(
+            sonnet.supported_efforts(),
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
+
+        // schema 为 null：有倍率、无 effort
+        let auto = &resp.models[1];
+        assert_eq!(auto.rate_multiplier, Some(1.0));
+        assert!(auto.supported_efforts().is_empty());
+
+        // 全部缺省
+        let plain = &resp.models[2];
+        assert!(plain.rate_multiplier.is_none());
+        assert!(plain.rate_unit.is_none());
+        assert!(plain.supported_efforts().is_empty());
+    }
+
+    #[test]
+    fn test_schema_without_effort_enum_yields_no_efforts() {
+        // schema 存在但没有 effort 枚举（结构不符预期时不应 panic）
+        let json = r#"{"models":[{"modelId":"x","additionalModelRequestFieldsSchema":{"type":"object","properties":{"thinking":{}}}}]}"#;
+        let resp: ListAvailableModelsResponse = serde_json::from_str(json).unwrap();
+        assert!(resp.models[0].supported_efforts().is_empty());
     }
 }

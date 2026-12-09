@@ -9,8 +9,9 @@ use anyhow::Context;
 
 use crate::http_client::{ProxyConfig, build_client};
 use crate::kiro::model::token_refresh::{
-    CreateTokenRequest, CreateTokenResponse, OidcErrorResponse, RegisterClientRequest,
-    RegisterClientResponse, StartDeviceAuthorizationRequest, StartDeviceAuthorizationResponse,
+    AuthCodeTokenRequest, CreateTokenRequest, CreateTokenResponse, OidcErrorResponse,
+    RegisterClientRequest, RegisterClientResponse, StartDeviceAuthorizationRequest,
+    StartDeviceAuthorizationResponse,
 };
 use crate::model::config::Config;
 
@@ -67,6 +68,7 @@ pub async fn register_client(
             "refresh_token".to_string(),
         ],
         issuer_url: start_url.to_string(),
+        redirect_uris: None,
     };
 
     let resp = client
@@ -189,4 +191,123 @@ pub async fn poll_token(
     }
 
     PollResult::Error(anyhow::anyhow!("轮询令牌失败 {}: {}", status, body_text))
+}
+
+/// 注册用于 Authorization Code + PKCE 流程的 AWS SSO OIDC 客户端（供 Portal `login_option=awsidc` 跳转使用）
+pub async fn register_auth_code_client(
+    region: &str,
+    start_url: &str,
+    redirect_uri: &str,
+    config: &Config,
+    proxy: Option<&ProxyConfig>,
+) -> anyhow::Result<RegisterClientResponse> {
+    let url = format!("{}/client/register", oidc_endpoint(region));
+    let client = build_client(proxy, 30, config.tls_backend)?;
+
+    let body = RegisterClientRequest {
+        client_name: "Kiro IDE".to_string(),
+        client_type: "public".to_string(),
+        scopes: KIRO_SCOPES.iter().map(|s| s.to_string()).collect(),
+        grant_types: vec![
+            "authorization_code".to_string(),
+            "refresh_token".to_string(),
+        ],
+        issuer_url: start_url.to_string(),
+        redirect_uris: Some(vec![redirect_uri.to_string()]),
+    };
+
+    let resp = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("host", format!("oidc.{}.amazonaws.com", region))
+        .json(&body)
+        .send()
+        .await
+        .context("注册 AWS SSO OIDC (auth_code) 客户端请求失败")?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let body_text = resp.text().await.unwrap_or_default();
+        anyhow::bail!("注册 AWS SSO OIDC 客户端失败 {}: {}", status, body_text);
+    }
+
+    resp.json::<RegisterClientResponse>()
+        .await
+        .context("解析 AWS SSO OIDC 注册响应失败")
+}
+
+/// 构建 AWS SSO OIDC Authorization Code + PKCE 授权跳转 URL
+pub fn build_auth_code_authorize_url(
+    region: &str,
+    authorization_endpoint: Option<&str>,
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+    code_challenge: &str,
+) -> String {
+    let base = authorization_endpoint
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}/authorize", oidc_endpoint(region)));
+    let scopes = KIRO_SCOPES.join(",");
+    format!(
+        "{}?response_type=code&client_id={}&redirect_uri={}&scopes={}&state={}&code_challenge={}&code_challenge_method=S256",
+        base,
+        urlencoding::encode(client_id),
+        urlencoding::encode(redirect_uri),
+        urlencoding::encode(&scopes),
+        urlencoding::encode(state),
+        urlencoding::encode(code_challenge),
+    )
+}
+
+/// 使用 Authorization Code + PKCE 换取 AWS SSO OIDC Token
+pub async fn exchange_auth_code_for_token(
+    region: &str,
+    token_endpoint: Option<&str>,
+    client_id: &str,
+    client_secret: &str,
+    code: &str,
+    code_verifier: &str,
+    redirect_uri: &str,
+    config: &Config,
+    proxy: Option<&ProxyConfig>,
+) -> anyhow::Result<CreateTokenResponse> {
+    let url = token_endpoint
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}/token", oidc_endpoint(region)));
+    let client = build_client(proxy, 30, config.tls_backend)?;
+
+    let body = AuthCodeTokenRequest {
+        client_id: client_id.to_string(),
+        client_secret: client_secret.to_string(),
+        grant_type: "authorization_code".to_string(),
+        code: code.to_string(),
+        redirect_uri: redirect_uri.to_string(),
+        code_verifier: code_verifier.to_string(),
+    };
+
+    let resp = client
+        .post(&url)
+        .header("content-type", "application/json")
+        .header("host", format!("oidc.{}.amazonaws.com", region))
+        .json(&body)
+        .send()
+        .await
+        .context("AWS SSO OIDC 授权码换取 Token 请求失败")?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let body_text = resp.text().await.unwrap_or_default();
+        anyhow::bail!(
+            "AWS SSO OIDC 授权码换取 Token 失败 {}: {}",
+            status,
+            body_text
+        );
+    }
+
+    resp.json::<CreateTokenResponse>()
+        .await
+        .context("解析 AWS SSO OIDC Token 响应失败")
 }
