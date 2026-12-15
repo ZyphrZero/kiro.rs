@@ -74,6 +74,18 @@ pub fn build_client(
         .build()?)
 }
 
+/// 构建禁用自动重定向的 HTTP Client（用于 OIDC discovery，防止 3xx 跳转到非允许主机）
+pub fn build_client_no_redirect(
+    proxy: Option<&ProxyConfig>,
+    timeout_secs: u64,
+    tls_backend: TlsBackend,
+) -> anyhow::Result<Client> {
+    Ok(client_builder(proxy, tls_backend)?
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?)
+}
+
 /// API streams need separate connection and idle deadlines; active reads reset
 /// the idle timer, so upstream silence is bounded without bounding the answer.
 ///

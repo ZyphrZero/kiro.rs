@@ -142,6 +142,10 @@ export interface CredentialStatusItem {
   balanceUpdatedAt?: number
   /** 凭据添加（创建）时间（RFC3339 格式）；旧凭据缺失时为 undefined */
   createdAt?: string
+  /** SSO / Auth Region，重新登录时回填 AWS Region */
+  region?: string | null
+  /** SSO Start URL，重新登录时回填 */
+  startUrl?: string | null
 }
 
 // 余额响应
@@ -175,6 +179,12 @@ export interface AvailableModelItem {
   description?: string
   maxInputTokens?: number
   maxOutputTokens?: number
+  /** 计费倍率（上游 rateMultiplier） */
+  rateMultiplier?: number
+  /** 计费单位（上游 rateUnit，如 "Credit"） */
+  rateUnit?: string
+  /** 上游声明可用的 effort 档位 */
+  supportedEfforts?: string[]
 }
 
 // 真实模型请求测试结果
@@ -492,8 +502,9 @@ export type PollIdcLoginResponse =
   | { status: 'pending' }
   | { status: 'success'; credentialId: number }
   | { status: 'expired' }
+  | { status: 'redirect'; authorizeUrl: string }
 
-// Social 登录（Portal PKCE OAuth）
+// Social / Organization Portal 登录（PKCE OAuth）
 export interface StartSocialLoginRequest {
   priority?: number
   email?: string
@@ -501,10 +512,11 @@ export interface StartSocialLoginRequest {
   authEndpoint?: string
 }
 
-/** 远程访问时手动完成 Social 登录：从浏览器地址栏粘贴的回调 URL 中提取参数 */
+/** 远程访问时手动完成 Social / Organization 登录：直接提交回调 URL（兼容旧 code/state 字段） */
 export interface CompleteSocialLoginRequest {
-  code: string
-  state: string
+  callbackUrl?: string
+  code?: string
+  state?: string
   loginOption?: string
   path?: string
 }

@@ -77,8 +77,15 @@ function UpstreamModelRow({ model }: { model: AvailableModelItem }) {
             </div>
           )}
         </div>
-        {(model.maxInputTokens != null || model.maxOutputTokens != null) && (
+        {(model.rateMultiplier != null ||
+          model.maxInputTokens != null ||
+          model.maxOutputTokens != null) && (
           <div className="flex shrink-0 flex-wrap gap-1 self-start text-[11px] tabular-nums text-muted-foreground">
+            {model.rateMultiplier != null && (
+              <span className="font-medium text-foreground">
+                {Number(model.rateMultiplier.toFixed(2))}x {model.rateUnit || 'Credit'}
+              </span>
+            )}
             {model.maxInputTokens != null && <span>输入 {model.maxInputTokens.toLocaleString()}</span>}
             {model.maxOutputTokens != null && <span>输出 {model.maxOutputTokens.toLocaleString()}</span>}
           </div>
