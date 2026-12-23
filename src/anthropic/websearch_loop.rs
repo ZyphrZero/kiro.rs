@@ -1627,7 +1627,11 @@ async fn run_web_search_loop_inner(
                     .refusal_info
                     .as_ref()
                     .and_then(|r| r.category.as_deref());
-                if crate::model::refusal_fallback::RefusalFallbackManager::is_fallback_eligible_category(category) {
+                if round.refusal_info.as_ref().is_some_and(|r| r.is_model_access_restricted()) {
+                    if let Some(model) = super::converter::map_model(&payload.model) {
+                        provider.token_manager().report_model_access_restricted(credential_id, &model);
+                    }
+                } else if crate::model::refusal_fallback::RefusalFallbackManager::is_fallback_eligible_category(category) {
                     if let Some(fb) = refusal_fallback.take() {
                         let detail = round
                             .refusal_info
@@ -1791,7 +1795,11 @@ async fn run_web_search_loop_inner(
             );
         }
         tracer.set_stop_reason(&stop_reason);
-        settlement.finish("success", "success", None, None);
+        if let Some(info) = round.refusal_info.as_ref().filter(|r| r.is_model_access_restricted()) {
+            settlement.finish("error", "error", Some(outcome::MODEL_ACCESS_RESTRICTED), info.explanation.as_deref());
+        } else {
+            settlement.finish("success", "success", None, None);
+        }
 
         return if let Some(emitter) = emitter.as_deref_mut() {
             emitter

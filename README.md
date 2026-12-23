@@ -720,6 +720,8 @@ Kiro 上游可能返回原生 `reasoningContentEvent`。`kiro-rs` 会把它转�
 
 上游返回 `CONTENT_FILTERED` 时按拒答处理：Anthropic 响应 `stop_reason` 为 `refusal`（Chat Completions 为 `content_filter`，Responses 为 `incomplete`）。它表示 Kiro 上游终止了生成，不表示客户端用完了输出 Token，也不会被后续的 `max_tokens` 或上下文窗口事件覆盖。
 
+当拒答说明以完整句子 `Your access to this model is restricted.` 开头时，网关保留本次拒答，不自动重发或回退模型。请求追踪标记为 `model_access_restricted`，调度器在 15 分钟内跳过该凭据与模型的组合，其他模型不受影响。冷却仅保存在内存中，进程重启后清空。
+
 ### 结构化输出（`output_config.format`）
 
 Kiro 上游没有原生的结构化输出字段，因此 `output_config.format = {"type":"json_schema","schema":{...}}` 通过「提示词注入 + 响应提取」实现（`/v1/messages`、`/cc/v1/messages`）：schema 以系统提示追加到请求末尾，响应中最后一个合法且符合 schema 的 JSON 会替换 text 内容（模型通常先说明理由再给结论）（校验支持 `type`、`required`、`properties`、`additionalProperties`、`enum`、`const`、`items`、`anyOf`/`oneOf`/`allOf`、本地 `$ref`，其它关键字忽略）。该模式下流式响应会缓冲到结束后再一次性输出；找不到合规 JSON 时原样返回并记录一条不含内容的 warn。`format` 不会转发给 Kiro；未带 `format` 的请求行为不变。暂不覆盖 Chat Completions / Responses 适配层和 web_search（含混合工具循环），带 web_search 工具时原样返回并记录一条 warn。`/v1/messages/count_tokens` 带同样的 `output_config.format` 时，估算会包含注入的 schema 指令。

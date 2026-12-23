@@ -73,6 +73,7 @@ enum Mode {
     RefusedWithInvalidTool,
     RefusedWithEmptyTool,
     RefusedBare,
+    ModelAccessRestricted,
     /// `claude-opus-5.5` 返回思考后 CYBER 拒答；回退到 `claude-opus-4.8` 时正常作答。
     RefusalFallbackCyber,
     /// `claude-opus-5.5` 返回 BIO 拒答（显式高危类别，不应自动回退）。
@@ -735,6 +736,12 @@ async fn fixture_with_config(mode: Mode, config: Config) -> Fixture {
             if matches!(mode, Mode::NoProviderUsage) {
                 return Response::new(Body::from(frame("assistantResponseEvent", json!({"content": "ok"}))));
             }
+            if matches!(mode, Mode::ModelAccessRestricted) {
+                return Response::new(Body::from(frame("metadataEvent", json!({
+                    "stopReason": "CONTENT_FILTERED",
+                    "stopDetails": {"refusal": {"explanation": "Your access to this model is restricted."}}
+                }))));
+            }
             if matches!(mode, Mode::Refused | Mode::RefusedWithSearch | Mode::RefusedWithPartialTool | Mode::RefusedWithInvalidTool | Mode::RefusedWithEmptyTool | Mode::RefusedBare) {
                 let mut bytes = Vec::new();
                 if matches!(mode, Mode::RefusedWithSearch) {
@@ -1173,6 +1180,50 @@ async fn gateway_damaged_frames_are_errors_not_success() {
         }
         let response = request(f.state.clone(), "messages", false).await;
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    }
+}
+
+#[tokio::test]
+async fn model_access_restriction_preserves_refusal_without_replay() {
+    use crate::model::refusal_fallback::{RefusalFallbackConfig, RefusalFallbackManager};
+
+    for (stream, search) in [(false, false), (true, false), (false, true), (true, true)] {
+        let f = fixture(Mode::ModelAccessRestricted).await;
+        let store = Arc::new(TraceStore::open_in_memory().unwrap());
+        let fallback = RefusalFallbackManager::new(RefusalFallbackConfig {
+            enabled: true,
+            ..Default::default()
+        });
+        let state = f.state.clone()
+            .with_trace_store(Some(store.clone()))
+            .with_refusal_fallback(Some(fallback));
+        let mut payload = json!({
+            "model": "claude-opus-5-5", "max_tokens": 64, "stream": stream,
+            "messages": [{"role":"user","content":"hello"}]
+        });
+        if search {
+            payload["tools"] = json!([
+                {"type":"web_search_20250305","name":"web_search"},
+                {"name":"run","description":"test","input_schema":{"type":"object","properties":{}}}
+            ]);
+        }
+        let response = post_messages(
+            axum::extract::State(state),
+            Extension(key()),
+            Json(serde_json::from_value(payload).unwrap()),
+        ).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        assert!(body.contains(r#""refusal""#), "{body}");
+        assert_eq!(f.calls.load(Ordering::Relaxed), 1);
+        let (records, count) = store.query_paged(&TraceQuery { limit: 10, ..Default::default() });
+        assert_eq!(count, 1);
+        assert_eq!(records[0].final_status, "error");
+        assert_eq!(records[0].error_type.as_deref(), Some("model_access_restricted"));
+        assert_eq!(records[0].stop_reason.as_deref(), Some("refusal"));
+        let manager = f.state.kiro_provider.as_ref().unwrap().token_manager();
+        assert!(!manager.has_available_credentials(Some("claude-opus-5.5"), None));
+        assert!(manager.has_available_credentials(Some("claude-opus-4.8"), None));
     }
 }
 
