@@ -1842,7 +1842,12 @@ fn create_sse_stream(
                             let final_events = settlement.finish_structured(final_events);
                             settlement.tracer.mark_first_content(&final_events);
                             settlement.update(&ctx, sent_bytes);
-                            if let Some(message) = ctx.tool_stream_refusal_message() {
+                            if ctx.is_model_access_restricted() {
+                                if let Some(model) = super::converter::map_model(&ctx.model) {
+                                    provider.token_manager().report_model_access_restricted(settlement.credential_id, &model);
+                                }
+                                settlement.finish("error", "error", Some(outcome::MODEL_ACCESS_RESTRICTED), ctx.refusal_detail().as_deref(), None);
+                            } else if let Some(message) = ctx.tool_stream_refusal_message() {
                                 settlement.finish(
                                     "error", "interrupted", Some("upstream_refusal"), Some(message), None,
                                 );
@@ -2581,10 +2586,14 @@ async fn execute_non_stream_request_inner(
 
         decoder.finish_cost(true).await;
         let refused = refusal_info.is_some();
+        let restriction = refusal_info.as_ref().filter(|r| r.is_model_access_restricted());
+        if restriction.is_some() && let Some(upstream) = super::converter::map_model(model) {
+            provider.token_manager().report_model_access_restricted(credential_id, &upstream);
+        }
 
         // 非流式路径尚未向客户端发送任何字节：若命中允许回退的 CONTENT_FILTERED 且未产出可见正文/工具，
         // 自动切换目标模型重跑一次。
-        if refused && text_content.trim().is_empty() && !has_tool_use {
+        if refused && restriction.is_none() && text_content.trim().is_empty() && !has_tool_use {
             let category = refusal_info
                 .as_ref()
                 .and_then(|r| r.category.as_deref());
@@ -2810,6 +2819,7 @@ async fn execute_non_stream_request_inner(
             }
         }
 
+        let status = if restriction.is_some() { "error" } else { "success" };
         hook.record(
             credential_id,
             final_input_tokens,
@@ -2817,14 +2827,14 @@ async fn execute_non_stream_request_inner(
             cache_creation_tokens,
             cache_read_tokens,
             credits,
-            "success",
+            status,
         );
         tracer.set_returned_thinking(returned_thinking_mode, returned_thinking_chars);
         tracer.set_stop_reason(&stop_reason);
         tracer.finalize(
-            "success",
-            None,
-            None,
+            status,
+            restriction.map(|_| outcome::MODEL_ACCESS_RESTRICTED),
+            restriction.and_then(|r| r.explanation.as_deref()),
             None,
             TraceUsage {
                 input_tokens: final_input_tokens.max(0) as u64,

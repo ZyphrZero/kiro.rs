@@ -81,6 +81,17 @@ pub struct Refusal {
     pub explanation: Option<String>,
 }
 
+impl Refusal {
+    /// Only the upstream entitlement message, never user or assistant text.
+    pub fn is_model_access_restricted(&self) -> bool {
+        const MESSAGE: &str = "Your access to this model is restricted";
+        self.explanation
+            .as_deref()
+            .and_then(|text| text.trim().strip_prefix(MESSAGE))
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.'))
+    }
+}
+
 /// `metadataEvent.stopDetails`。
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
