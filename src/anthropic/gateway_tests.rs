@@ -1291,6 +1291,61 @@ async fn gateway_content_filter_refusal_is_not_a_successful_end_turn() {
 }
 
 #[tokio::test]
+async fn gateway_refusal_ban_keywords_apply_to_each_response_path() {
+    for stream in [false, true] {
+        for search in [false, true] {
+            let mut config = Config::default();
+            config.suspended_detection_enabled = true;
+            config.suspended_ban_keywords = vec!["MODEL cannot continue".into()];
+            let f = fixture_with_config(Mode::Refused, config).await;
+            let mut payload = json!({
+                "model": "gpt-5.6-sol", "max_tokens": 64, "stream": stream,
+                "messages": [{"role":"user","content":"hello"}]
+            });
+            if search {
+                payload["tools"] = json!([
+                    {"type":"web_search_20250305","name":"web_search"},
+                    {"name":"run","description":"test","input_schema":{"type":"object"}}
+                ]);
+            }
+            let response = post_messages(
+                axum::extract::State(f.state.clone()),
+                Extension(key()),
+                Json(serde_json::from_value(payload).unwrap()),
+            ).await;
+            let body = body_string(response).await;
+            assert!(body.contains(r#""refusal""#), "{body}");
+            let manager = f.state.kiro_provider.as_ref().unwrap().token_manager();
+            let snapshot = manager.snapshot();
+            assert_eq!(
+                snapshot.entries[0].disabled_reason.as_deref(), Some("Suspended"),
+                "stream={stream} search={search}"
+            );
+            assert!(!manager.has_available_credentials(None, None));
+        }
+    }
+}
+
+#[tokio::test]
+async fn gateway_refusal_ban_keywords_require_enabled_matching_metadata() {
+    for (mode, enabled, keyword) in [
+        (Mode::Refused, false, "cannot continue"),
+        (Mode::Refused, true, "unrelated"),
+        (Mode::RefusedBare, true, "CONTENT_FILTERED"),
+        (Mode::NoProviderUsage, true, "ok"),
+    ] {
+        let mut config = Config::default();
+        config.suspended_detection_enabled = enabled;
+        config.suspended_ban_keywords = vec![keyword.into()];
+        let f = fixture_with_config(mode, config).await;
+        let response = request(f.state.clone(), "messages", false).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let manager = f.state.kiro_provider.as_ref().unwrap().token_manager();
+        assert!(manager.has_available_credentials(None, None));
+    }
+}
+
+#[tokio::test]
 async fn gateway_refusal_nonstream_compatibility_and_bare_metadata() {
     for mode in [Mode::Refused, Mode::RefusedBare] {
         let f = fixture(mode).await;
