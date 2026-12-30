@@ -587,6 +587,11 @@ async fn run_round(
         tracer,
     )
     .await;
+    if let Some(info) = &outcome.refusal_info {
+        super::handlers::check_refusal_ban_keywords(
+            provider, credential_id, &payload.model, group, info,
+        );
+    }
     // Carry the declared tool schemas so the flush step runs the shared `<invoke>` text
     // fault tolerance with the same rules as the streaming path (H2).
     outcome.invoke_tool_schemas = invoke_tool_schemas;

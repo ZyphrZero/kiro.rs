@@ -1608,6 +1608,27 @@ fn create_ping_sse() -> Bytes {
     Bytes::from("event: ping\ndata: {\"type\": \"ping\"}\n\n")
 }
 
+/// HTTP 2xx 已跳过 provider 的错误响应检测。只检查上游拒答字段，
+/// 避免用户可控的正文、工具参数或合成的默认拒答文案触发封禁。
+pub(super) fn check_refusal_ban_keywords(
+    provider: &crate::kiro::provider::KiroProvider,
+    credential_id: u64,
+    model: &str,
+    group: Option<&str>,
+    refusal: &crate::kiro::model::events::Refusal,
+) {
+    let manager = provider.token_manager();
+    if manager.get_suspended_detection_enabled()
+        && [refusal.category.as_deref(), refusal.explanation.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|value| manager.matches_suspended_ban_keywords(value))
+    {
+        let upstream_model = super::converter::map_model(model);
+        manager.report_suspended_for_request(credential_id, upstream_model.as_deref(), group);
+    }
+}
+
 /// 创建 SSE 事件流
 #[allow(clippy::too_many_arguments)]
 fn create_sse_stream(
@@ -1698,6 +1719,14 @@ fn create_sse_stream(
                                                 if let Some((error, failure)) = upstream_event_error(&event) {
                                                     let bytes = settlement.interrupt(&mut ctx, events, &failure, &error, sent_bytes);
                                                     return Some((stream::iter(bytes), (body_stream, ctx, decoder, true, ping_interval, settlement, sent_bytes, attempt_bytes, provider, group, refusal_fallback)));
+                                                }
+                                                if let Event::Metadata(metadata) = &event
+                                                    && let Some(info) = metadata.content_filter_refusal_info()
+                                                {
+                                                    check_refusal_ban_keywords(
+                                                        &provider, settlement.credential_id, &ctx.model,
+                                                        group.as_deref(), &info,
+                                                    );
                                                 }
                                                 let generated = ctx.process_kiro_event(&event);
                                                 // 结构化模式下内容被缓冲，首字时间在流末真正发出时再记
@@ -2514,6 +2543,9 @@ async fn execute_non_stream_request_inner(
                                     tracing::warn!(
                                         "上游内容过滤拒答: {}",
                                         crate::kiro::model::events::MetadataEvent::format_refusal_detail(&info)
+                                    );
+                                    check_refusal_ban_keywords(
+                                        &provider, credential_id, model, group.as_deref(), &info,
                                     );
                                     refusal_info = Some(info);
                                 }
