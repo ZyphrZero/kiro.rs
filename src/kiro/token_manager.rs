@@ -1100,6 +1100,8 @@ struct CredentialEntry {
     /// `Some(t)` 且 `t > now()` 时视为不可用；`t <= now()` 时自动恢复。
     /// 不持久化，进程重启后清空。
     throttled_until: Option<Instant>,
+    /// HTTP 200 metadata can deny a single model even when discovery lists it.
+    model_restrictions: HashMap<String, Instant>,
     /// 当前滑动窗口内累计的账号级 429 次数（未达 min_hits 时不冷却）。
     /// 成功、窗口过期或实际冷却后清零；不持久化。
     account_throttle_hits: u32,
@@ -1714,6 +1716,7 @@ impl MultiTokenManager {
                     quota_exceeded_at,
                     success_count: 0,
                     last_used_at: None,
+                    model_restrictions: HashMap::new(),
                     throttled_until: None,
                     account_throttle_hits: 0,
                     account_throttle_window_start: None,
@@ -1958,6 +1961,31 @@ impl MultiTokenManager {
             .entry(id)
             .or_insert_with(|| Arc::new(TokioMutex::new(())))
             .clone()
+    }
+
+    pub(crate) fn report_model_access_restricted(&self, id: u64, model: &str) {
+        // A restriction is not evidence of an account suspension. Probe again
+        // on the next normal request after a short, process-local cooldown.
+        const COOLDOWN: StdDuration = StdDuration::from_secs(15 * 60);
+        let mut entries = self.entries.lock();
+        if let Some(entry) = entries.iter_mut().find(|entry| entry.id == id) {
+            let now = Instant::now();
+            entry.model_restrictions.retain(|_, until| *until > now);
+            entry
+                .model_restrictions
+                .insert(model.to_ascii_lowercase(), now + COOLDOWN);
+        }
+    }
+
+    fn routing_support(&self, entry: &CredentialEntry, model: Option<&str>) -> CachedModelSupport {
+        if !entry.model_restrictions.is_empty()
+            && let Some(model) = model
+            && let Some(until) = entry.model_restrictions.get(&model.to_ascii_lowercase())
+            && *until > Instant::now()
+        {
+            return CachedModelSupport::Unsupported;
+        }
+        self.cached_model_support(entry.id, model)
     }
 
     fn cached_model_support(&self, id: u64, model: Option<&str>) -> CachedModelSupport {
@@ -2220,7 +2248,7 @@ impl MultiTokenManager {
                 .unwrap_or(false)
             && !self.rpm_exceeded(entry, now)
             && group_matches(&entry.credentials.groups, group)
-            && self.cached_model_support(entry.id, model) != CachedModelSupport::Unsupported
+            && self.routing_support(entry, model) != CachedModelSupport::Unsupported
     }
 
     /// 判断凭据在当前 60 秒滑动窗口内是否已达到 RPM 上限。
@@ -2270,7 +2298,7 @@ impl MultiTokenManager {
                     .map(|until| until > now)
                     .unwrap_or(false)
                 && group_matches(&entry.credentials.groups, group)
-                && self.cached_model_support(entry.id, model) != CachedModelSupport::Unsupported
+                && self.routing_support(entry, model) != CachedModelSupport::Unsupported
         }) {
             let fresh_count = entry
                 .rpm_window
@@ -2363,7 +2391,7 @@ impl MultiTokenManager {
             entries.iter().any(|entry| {
                 !entry.disabled
                     && group_matches(&entry.credentials.groups, group)
-                    && self.cached_model_support(entry.id, model) != CachedModelSupport::Unsupported
+                    && self.routing_support(entry, model) != CachedModelSupport::Unsupported
             })
         };
 
@@ -2443,7 +2471,7 @@ impl MultiTokenManager {
                     .filter(|(_, e)| {
                         self.entry_available_for_request(e, model, group, now)
                     })
-                    .map(|(idx, e)| (idx, self.cached_model_support(e.id, model)))
+                    .map(|(idx, e)| (idx, self.routing_support(e, model)))
                     .collect();
 
                 if candidates.is_empty() {
@@ -2669,7 +2697,7 @@ impl MultiTokenManager {
                     if let Some(retry_after) = entries.iter()
                         .filter(|entry| !entry.disabled
                             && group_matches(&entry.credentials.groups, group)
-                            && self.cached_model_support(entry.id, model) != CachedModelSupport::Unsupported)
+                            && self.routing_support(entry, model) != CachedModelSupport::Unsupported)
                         .filter_map(|entry| entry.throttled_until.and_then(|until| until.checked_duration_since(now)))
                         .map(|duration| duration.as_secs().saturating_add(u64::from(duration.subsec_nanos() > 0)))
                         .min()
@@ -3523,7 +3551,7 @@ impl MultiTokenManager {
                 if !entry.disabled
                     || entry.disabled_reason != Some(DisabledReason::TooManyFailures)
                     || !group_matches(&entry.credentials.groups, group)
-                    || self.cached_model_support(entry.id, model) == CachedModelSupport::Unsupported
+                    || self.routing_support(entry, model) == CachedModelSupport::Unsupported
                 {
                     continue;
                 }
@@ -4079,7 +4107,7 @@ impl MultiTokenManager {
                             .map(|t| t > throttled_now)
                             .unwrap_or(false)
                         && group_matches(&e.credentials.groups, group)
-                        && self.cached_model_support(e.id, model) != CachedModelSupport::Unsupported
+                        && self.routing_support(e, model) != CachedModelSupport::Unsupported
                 })
                 .count()
         }
@@ -4868,6 +4896,7 @@ impl MultiTokenManager {
                 quota_exceeded_at: None,
                 success_count: 0,
                 last_used_at: None,
+                model_restrictions: HashMap::new(),
                 throttled_until: None,
                 account_throttle_hits: 0,
                 account_throttle_window_start: None,
@@ -9054,6 +9083,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(context.id, 1);
+    }
+
+    #[tokio::test]
+    async fn model_access_restriction_is_scoped_and_expires() {
+        let manager = MultiTokenManager::new(
+            Config::default(),
+            vec![grouped_cred("first", &[]), grouped_cred("second", &[])],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        seed_model_cache(&manager, 1, &["model-a", "model-b"]);
+        manager.bind_session("session", 1);
+        manager.report_model_access_restricted(1, "MODEL-A");
+        let (ctx, route) = manager
+            .acquire_context_routed(Some("model-a"), None, Some("session"))
+            .await
+            .unwrap();
+        assert_eq!(ctx.id, 2);
+        assert_eq!(route.sticky_outcome, StickyOutcome::MissUnavailable);
+        let select = |model| manager.select_next_credential(Some(model), None).unwrap().0;
+        assert_eq!(select("model-a"), 2);
+        assert_eq!(select("model-b"), 1);
+        manager.entries.lock()[0].model_restrictions.insert("model-a".into(), Instant::now());
+        assert_eq!(select("model-a"), 1);
     }
 
     #[tokio::test]

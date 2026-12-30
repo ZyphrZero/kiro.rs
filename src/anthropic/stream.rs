@@ -1837,12 +1837,16 @@ impl StreamContext {
             .map(crate::kiro::model::events::MetadataEvent::format_refusal_detail)
     }
 
+    pub fn is_model_access_restricted(&self) -> bool {
+        self.refusal_info.as_ref().is_some_and(|r| r.is_model_access_restricted())
+    }
+
     /// 是否允许在同一条 SSE 流内无缝执行拒答自动回退：
     /// 1. 确实命中了 `CONTENT_FILTERED`；
     /// 2. 尚未向客户端吐出任何可见正文（text_delta）或工具调用（tool_use）；
     /// 3. 拒答分类属于允许回退的范围（空分类或 `CYBER`）。
     pub fn can_refusal_fallback(&self) -> bool {
-        if !self.is_refused() || self.emitted_visible_output {
+        if !self.is_refused() || self.emitted_visible_output || self.is_model_access_restricted() {
             return false;
         }
         let category = self
