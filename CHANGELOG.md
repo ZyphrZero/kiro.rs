@@ -6,6 +6,56 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.12] - 2026-12-30
+
+主题：**组织邮箱两跳 Portal OAuth 登录与上游模型倍率/推理力度元数据透出、HTTP 200 模型权限受限对级冷却与拒答元数据封禁关键词检测、入站图片缩放跨请求 LRU 缓存、历史纯工具调用空文本占位修复，以及 TLS / HTTP/2 核心安全依赖升级**。本版汇总 `v0.9.11` 之后合并的 6 个 PR（#187、#190、#192、#194、#197、#198），保持向后兼容，无需配置变更或数据迁移。
+
+### 🔐 组织邮箱两跳 Portal OAuth 登录、模型元数据与刷新失败重登
+
+> 来源：[PR #194](https://github.com/ZyphrZero/kiro.rs/pull/194)，提交人：[@stormrise](https://github.com/stormrise)，感谢贡献。
+
+- 支持通过 Kiro Portal 两跳回调（Two-leg OAuth）完成组织账号登录：覆盖外部 IdP（Microsoft Entra ID / Okta，支持工作邮箱或 Start URL）以及 AWS IAM Identity Center（`login_option=awsidc`，`authorization_code` + PKCE）；本地回调同时监听双栈回环地址（`127.0.0.1` 与 `[::1]`，`http://localhost:{port}`），后端与管理界面同步支持远程部署下手动粘贴完整回调 URL 完成两跳授权。
+- 新增 `replace_external_idp_relogin_credentials`，对既有 External IdP / IdC 凭据执行重新登录时原地完整更新 Token 与 IdP 配置字段并重置健康状态与模型缓存，不再产生重复凭据。
+- 解析并透出上游 `ListAvailableModels` 返回的模型倍率与推理力度能力：当上游提供对应字段时，`GET /v1/models` 新增 `rate_multiplier`、`rate_unit` 与 `supported_efforts`（从 `additionalModelRequestFieldsSchema` 的 `output_config.properties.effort` 枚举提取；多凭据聚合取最大倍率与首个非空单位；自定义模型别名不附带上述字段）；管理后台可用模型弹窗与设置页同步展示倍率乘数与推理力度徽章。
+- 模型列表与余额加载触发的 IdC Token 刷新失败同样计入刷新失败计数，使凭据卡片及时切换为「重新登录」入口并自动预填该凭据已保存的 `region` 与 `startUrl`（API Key 凭据保持原有刷新入口）。
+
+### 🛡️ HTTP 200 模型权限受限对级冷却与拒答元数据封禁关键词检测
+
+> 来源：[PR #197](https://github.com/ZyphrZero/kiro.rs/pull/197)（关闭 [Issue #196](https://github.com/ZyphrZero/kiro.rs/issues/196)）、[PR #198](https://github.com/ZyphrZero/kiro.rs/pull/198)，提交人：[@d0zingcat](https://github.com/d0zingcat)，感谢贡献。
+
+- 显式模型访问受限识别与对级冷却（#197 / #196）：当上游以 HTTP 200 流末 `CONTENT_FILTERED` 元数据返回以完整句子 `Your access to this model is restricted` 开头的拒答说明时，原样保留本次拒答响应，不触发自动重放或 `refusalFallback` 模型回退；请求追踪标记错误类型 `model_access_restricted` 并将请求级用量状态记为 `error`（单跳 HTTP 尝试仍如实记录 `200`）。调度器对该「凭据 + 映射后模型」组合执行 15 分钟进程内存冷却（含粘性会话解绑、候选选号、限流重试间隔估算与自愈范围判断），同凭据下的其他模型与普通内容安全拒答不受影响。
+- HTTP 2xx 拒答元数据自定义封禁关键词检测（#198）：修复 HTTP 2xx 响应在返回头部后跳过非 2xx 错误体封禁检测的盲区。当 `suspendedDetectionEnabled` 开启时，对流式、非流式及 `web_search` 混合工具循环收到的上游 `CONTENT_FILTERED` 结构化拒答（`category` 与 `explanation` 字段）执行大小写不敏感的 `suspendedBanKeywords` 匹配；命中时立即将服务该次尝试的凭据标记为 `Suspended` 并从调度与自动自愈中剔除，绝不扫描生成正文、工具参数或裸 `CONTENT_FILTERED` 合成占位符。
+
+### ⚡ 入站图片缩放跨请求 LRU 缓存与历史纯工具调用空占位修复
+
+> 来源：[PR #190](https://github.com/ZyphrZero/kiro.rs/pull/190)（关闭 [Issue #189](https://github.com/ZyphrZero/kiro.rs/issues/189)）、[PR #192](https://github.com/ZyphrZero/kiro.rs/pull/192)，提交人：[@childe](https://github.com/childe)，感谢贡献。
+
+- 入站图片缩放结果跨请求缓存（#190 / #189）：新增按字节记账的进程内 LRU 缓存（默认上限 `64 MiB`，可通过环境变量 `KIRO_RS_IMAGE_CACHE_MAX_BYTES` 调整，设为 `0` 关闭），以图片内容 SHA-256、图像格式及完整 `ResizeConfig` 为键跨请求复用用户消息与 `tool_result` 图片的缩放结果（缩放期间不持锁），消除多轮长会话每轮重复解码与 Lanczos3 缩放历史截图的 CPU 开销；`peek_dimensions` 同步优化为仅保留前 `64 KiB` 解码前缀读取尺寸并分块完成完整 Base64 校验。
+- 历史纯工具调用轮次改用空字符串占位（#192）：将仅含 `tool_use`（或丢弃 `thinking` 后无正文）的历史 `assistant` 消息 `content` 占位符从单空格 `" "` 改为空字符串 `""`（单条转换与相邻 `assistant` 合并路径统一使用，合并拼接前显式跳过空占位与纯空白文本），修复 `gpt-5.x` 等模型在长会话中模仿前导空格并在工具调用前吐出乱码文本与泄露工具调用头的问题，同时保持 Claude 与 GPT 模型路径兼容。
+
+### 🔒 TLS 与 HTTP/2 核心传输层安全依赖升级
+
+> 来源：[PR #187](https://github.com/ZyphrZero/kiro.rs/pull/187)，提交人：[@beiqi7](https://github.com/beiqi7)，感谢贡献。
+
+- 升级 `Cargo.lock` 中 4 个核心传输层依赖至同主版本最新稳定补丁版：`rustls-webpki`（`0.103.8 -> 0.103.17`，按 SPKI 拒绝 8 个已泄露私钥的 emSign / eMudhra 中间 CA 证书及多项证书校验修复）、`webpki-roots`（`1.0.4 -> 1.0.12`，同步 Mozilla NSS 根证书信任库）、`rustls`（`0.23.35 -> 0.23.46`）与 `h2`（`0.4.13 -> 0.4.21`）。
+
+### 🙏 本版 PR 贡献者
+
+| 贡献者 | 已合并 PR |
+| --- | --- |
+| [@beiqi7](https://github.com/beiqi7) | [#187](https://github.com/ZyphrZero/kiro.rs/pull/187) |
+| [@childe](https://github.com/childe) | [#190](https://github.com/ZyphrZero/kiro.rs/pull/190)、[#192](https://github.com/ZyphrZero/kiro.rs/pull/192) |
+| [@d0zingcat](https://github.com/d0zingcat) | [#197](https://github.com/ZyphrZero/kiro.rs/pull/197)、[#198](https://github.com/ZyphrZero/kiro.rs/pull/198) |
+| [@stormrise](https://github.com/stormrise) | [#194](https://github.com/ZyphrZero/kiro.rs/pull/194) |
+
+### 📦 升级说明
+
+- `Cargo.toml`、`Cargo.lock` 与 `admin-ui/package.json` 版本统一为 `0.9.12`，仅包含上述 4 个传输层锁文件补丁升级，无新增外部依赖。
+- 无配置项或数据库结构破坏性变更，现有 `config.json`、`credentials.json`、`traces.db`、`costs.db`、`balance_cache.json` 与 `client_api_keys.json` 无需手动迁移；可选环境变量 `KIRO_RS_IMAGE_CACHE_MAX_BYTES` 未设置时默认启用 `64 MiB` 图片缩放缓存。
+- Docker 部署拉取 `0.9.12` 或 `latest` 后重建容器；仅重启旧容器不会更新二进制。不改写已发布的 `v0.9.11` 标签或产物。
+
+完整变更：[v0.9.11...v0.9.12](https://github.com/ZyphrZero/kiro.rs/compare/v0.9.11...v0.9.12)。
+
 ## [0.9.11] - 2026-11-30
 
 主题：**Claude Code ToolSearch 结构化 `tool_reference` 透传、历史工具调用 ID 兼容映射，以及历史孤立或重复 `tool_result` 逐轮过滤**。本版汇总 `v0.9.10` 之后合并的 2 个 PR（#185、#186）与 1 笔边界加固提交（`594519d`），无需配置变更或数据迁移。
